@@ -1,0 +1,688 @@
+diff --git a/pom.xml b/pom.xml
+index 8c40395..da645da 100644
+--- a/pom.xml
++++ b/pom.xml
+@@ -19,6 +19,7 @@
+ 
+     <properties>
+         <java.version>21</java.version>
++        <lombok.version>1.18.36</lombok.version>
+         <spring-ai.version>1.0.1</spring-ai.version>
+         <maven.compiler.source>21</maven.compiler.source>
+         <maven.compiler.target>21</maven.compiler.target>
+@@ -75,6 +76,19 @@
+             <scope>runtime</scope>
+         </dependency>
+ 
++        <!-- Security (SecurityConfig + BCrypt password hashing) -->
++        <dependency>
++            <groupId>org.springframework.boot</groupId>
++            <artifactId>spring-boot-starter-security</artifactId>
++        </dependency>
++
++        <!-- In-memory database for the "dev" profile (no PostgreSQL needed) -->
++        <dependency>
++            <groupId>com.h2database</groupId>
++            <artifactId>h2</artifactId>
++            <scope>runtime</scope>
++        </dependency>
++
+         <!-- Development Tools -->
+         <dependency>
+             <groupId>org.springframework.boot</groupId>
+@@ -122,7 +136,7 @@
+                         <path>
+                             <groupId>org.projectlombok</groupId>
+                             <artifactId>lombok</artifactId>
+-                            <version>1.18.32</version>
++                            <version>${lombok.version}</version>
+                         </path>
+                     </annotationProcessorPaths>
+                 </configuration>
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/config/DevDataSeeder.java b/src/main/java/com/Digi_Med/Hospital/Management/config/DevDataSeeder.java
+new file mode 100644
+index 0000000..e373ae3
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/config/DevDataSeeder.java
+@@ -0,0 +1,96 @@
++package com.Digi_Med.Hospital.Management.config;
++
++import com.Digi_Med.Hospital.Management.dtos.AppointmentRequest;
++import com.Digi_Med.Hospital.Management.dtos.DoctorRegistrationRequest;
++import com.Digi_Med.Hospital.Management.dtos.PatientRegistrationRequest;
++import com.Digi_Med.Hospital.Management.models.Role;
++import com.Digi_Med.Hospital.Management.models.User;
++import com.Digi_Med.Hospital.Management.repository.UserRepository;
++import com.Digi_Med.Hospital.Management.services.AppointmentService;
++import com.Digi_Med.Hospital.Management.services.DoctorService;
++import com.Digi_Med.Hospital.Management.services.PatientService;
++import org.springframework.boot.CommandLineRunner;
++import org.springframework.context.annotation.Profile;
++import org.springframework.security.crypto.password.PasswordEncoder;
++import org.springframework.stereotype.Component;
++
++import java.time.LocalDate;
++import java.time.LocalTime;
++
++/** Demo data for the "dev" profile only. Never runs against the real database. */
++@Component
++@Profile("dev")
++public class DevDataSeeder implements CommandLineRunner {
++
++    private final UserRepository users;
++    private final PasswordEncoder encoder;
++    private final DoctorService doctors;
++    private final PatientService patients;
++    private final AppointmentService appointments;
++
++    public DevDataSeeder(UserRepository users, PasswordEncoder encoder, DoctorService doctors,
++                         PatientService patients, AppointmentService appointments) {
++        this.users = users;
++        this.encoder = encoder;
++        this.doctors = doctors;
++        this.patients = patients;
++        this.appointments = appointments;
++    }
++
++    @Override
++    public void run(String... args) {
++        if (users.existsByEmail("admin@utsho.test")) return;
++
++        User admin = new User();
++        admin.setEmail("admin@utsho.test");
++        admin.setPassword(encoder.encode("admin123"));
++        admin.setFullName("Utsho Admin");
++        admin.setRole(Role.ADMIN);
++        users.save(admin);
++
++        long d1 = doctor("Nusrat", "Jahan", "Medical Oncology", "Oncology", "BMDC-A-40211", "nusrat@utsho.test", "01711000001", "MBBS, FCPS (Medicine), MD (Oncology)", "12");
++        long d2 = doctor("Tanvir", "Ahmed", "Radiation Oncology", "Oncology", "BMDC-A-38877", "tanvir@utsho.test", "01711000002", "MBBS, MD (Radiotherapy)", "9");
++        doctor("Farhana", "Islam", "Histopathology", "Pathology", "BMDC-A-45120", "farhana@utsho.test", "01711000003", "MBBS, MPhil (Pathology)", "7");
++
++        long p1 = patient("Arif", "Rahman", LocalDate.of(1968, 3, 14), "Male", "B+", "01812000004", "Dhanmondi, Road 7", "Dhaka", "Dhaka", "1205", "Hypertension. Colonoscopy 2025: ulcerated lesion.", "Penicillin");
++        long p2 = patient("Rahima", "Khatun", LocalDate.of(1975, 9, 2), "Female", "O+", "01812000001", "Agrabad C/A", "Chattogram", "Chattogram", "4100", "Breast lump left, biopsy pending.", "None known");
++        long p3 = patient("Kamal", "Hossain", LocalDate.of(1959, 12, 20), "Male", "A+", "01812000002", "Zindabazar", "Sylhet", "Sylhet", "3100", "Liver lesions, primary unknown.", "Sulfa drugs");
++        long p4 = patient("Mizanur", "Karim", LocalDate.of(1981, 6, 8), "Male", "AB+", "01812000019", "Shaheb Bazar", "Rajshahi", "Rajshahi", "6100", "Neck node, IHC done, NGS awaited.", "None known");
++
++        LocalDate today = LocalDate.now();
++        book(p1, d1, today, "09:30", "Follow-up after colonoscopy");
++        book(p2, d1, today, "10:00", "Review biopsy result");
++        book(p3, d1, today, "11:30", "CUP work-up review");
++        book(p4, d2, today.plusDays(1), "10:30", "Radiotherapy planning");
++        book(p1, d2, today.plusDays(2), "12:00", "Second opinion");
++    }
++
++    private long doctor(String f, String l, String spec, String dept, String lic, String email, String phone, String qual, String exp) {
++        DoctorRegistrationRequest r = new DoctorRegistrationRequest();
++        r.setFirstName(f); r.setLastName(l); r.setSpecialization(spec); r.setDepartment(dept);
++        r.setLicenseNumber(lic); r.setEmail(email); r.setLoginEmail(email); r.setLoginPassword("doctor123");
++        r.setPhoneNumber(phone); r.setQualification(qual); r.setExperience(exp);
++        r.setConsultationFee("1000"); r.setAvailability("Sun-Thu 09:00-16:00");
++        r.setChamberAddress("Utsho Cancer Centre, Dhaka");
++        return doctors.registerDoctor(r).getId();
++    }
++
++    private long patient(String f, String l, LocalDate dob, String g, String blood, String phone, String addr,
++                         String city, String state, String post, String history, String allergies) {
++        PatientRegistrationRequest r = new PatientRegistrationRequest();
++        r.setFirstName(f); r.setLastName(l); r.setDateOfBirth(dob); r.setGender(g); r.setBloodGroup(blood);
++        r.setPhoneNumber(phone); r.setAddressLine1(addr); r.setCity(city); r.setState(state); r.setPincode(post);
++        r.setCountry("Bangladesh"); r.setMedicalHistory(history); r.setAllergies(allergies);
++        r.setEmergencyContactName("Family contact"); r.setEmergencyContactNumber("01900000000");
++        r.setEmergencyContactRelation("Spouse");
++        r.setLoginEmail(f.toLowerCase() + "@patient.utsho.test"); r.setLoginPassword("patient123");
++        return patients.registerPatient(r).getId();
++    }
++
++    private void book(long patientId, long doctorId, LocalDate date, String time, String reason) {
++        AppointmentRequest r = new AppointmentRequest();
++        r.setPatientId(patientId); r.setDoctorId(doctorId); r.setAppointmentDate(date);
++        r.setAppointmentTime(LocalTime.parse(time)); r.setSymptoms(reason);
++        appointments.bookAppointment(r);
++    }
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/controller/AppointmentController.java b/src/main/java/com/Digi_Med/Hospital/Management/controller/AppointmentController.java
+index e69de29..00212d7 100644
+--- a/src/main/java/com/Digi_Med/Hospital/Management/controller/AppointmentController.java
++++ b/src/main/java/com/Digi_Med/Hospital/Management/controller/AppointmentController.java
+@@ -0,0 +1,81 @@
++package com.Digi_Med.Hospital.Management.controller;
++
++import com.Digi_Med.Hospital.Management.dtos.AppointmentRequest;
++import com.Digi_Med.Hospital.Management.dtos.AppointmentResponseDTO;
++import com.Digi_Med.Hospital.Management.services.AppointmentService;
++import jakarta.validation.Valid;
++import org.springframework.format.annotation.DateTimeFormat;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.annotation.*;
++
++import java.time.LocalDate;
++import java.time.LocalTime;
++import java.util.List;
++
++@RestController
++@RequestMapping("/api/appointments")
++public class AppointmentController {
++
++    private final AppointmentService appointmentService;
++
++    public AppointmentController(AppointmentService appointmentService) {
++        this.appointmentService = appointmentService;
++    }
++
++    @PostMapping("/book")
++    public ResponseEntity<AppointmentResponseDTO> book(@Valid @RequestBody AppointmentRequest request) {
++        return new ResponseEntity<>(appointmentService.bookAppointment(request), HttpStatus.CREATED);
++    }
++
++    @GetMapping
++    public ResponseEntity<List<AppointmentResponseDTO>> getAll() {
++        return ResponseEntity.ok(appointmentService.getAllAppointments());
++    }
++
++    @GetMapping("/{id}")
++    public ResponseEntity<AppointmentResponseDTO> getById(@PathVariable Long id) {
++        return ResponseEntity.ok(appointmentService.getAppointmentById(id));
++    }
++
++    @GetMapping("/patient/{patientId}")
++    public ResponseEntity<List<AppointmentResponseDTO>> byPatient(@PathVariable Long patientId) {
++        return ResponseEntity.ok(appointmentService.getAppointmentsByPatientId(patientId));
++    }
++
++    @GetMapping("/doctor/{doctorId}")
++    public ResponseEntity<List<AppointmentResponseDTO>> byDoctor(@PathVariable Long doctorId) {
++        return ResponseEntity.ok(appointmentService.getAppointmentsByDoctorId(doctorId));
++    }
++
++    @GetMapping("/doctor/{doctorId}/date")
++    public ResponseEntity<List<AppointmentResponseDTO>> byDoctorAndDate(
++            @PathVariable Long doctorId,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
++        return ResponseEntity.ok(appointmentService.getAppointmentsByDoctorAndDate(doctorId, date));
++    }
++
++    @GetMapping("/date")
++    public ResponseEntity<List<AppointmentResponseDTO>> byDate(
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
++        return ResponseEntity.ok(appointmentService.getAppointmentsByDate(date));
++    }
++
++    @PostMapping("/{id}/cancel")
++    public ResponseEntity<AppointmentResponseDTO> cancel(@PathVariable Long id) {
++        return ResponseEntity.ok(appointmentService.cancelAppointment(id));
++    }
++
++    @PostMapping("/{id}/complete")
++    public ResponseEntity<AppointmentResponseDTO> complete(@PathVariable Long id) {
++        return ResponseEntity.ok(appointmentService.completeAppointment(id));
++    }
++
++    @PutMapping("/{id}/reschedule")
++    public ResponseEntity<AppointmentResponseDTO> reschedule(
++            @PathVariable Long id,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.TIME) LocalTime time) {
++        return ResponseEntity.ok(appointmentService.rescheduleAppointment(id, date, time));
++    }
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/dtos/AppointmentRequest.java b/src/main/java/com/Digi_Med/Hospital/Management/dtos/AppointmentRequest.java
+index e69de29..636d9a6 100644
+--- a/src/main/java/com/Digi_Med/Hospital/Management/dtos/AppointmentRequest.java
++++ b/src/main/java/com/Digi_Med/Hospital/Management/dtos/AppointmentRequest.java
+@@ -0,0 +1,28 @@
++package com.Digi_Med.Hospital.Management.dtos;
++
++import com.fasterxml.jackson.annotation.JsonFormat;
++import jakarta.validation.constraints.NotNull;
++import lombok.Data;
++
++import java.time.LocalDate;
++import java.time.LocalTime;
++
++@Data
++public class AppointmentRequest {
++
++    @NotNull(message = "Patient is required")
++    private Long patientId;
++
++    @NotNull(message = "Doctor is required")
++    private Long doctorId;
++
++    @NotNull(message = "Appointment date is required")
++    private LocalDate appointmentDate;
++
++    @NotNull(message = "Appointment time is required")
++    @JsonFormat(pattern = "HH:mm[:ss]")
++    private LocalTime appointmentTime;
++
++    private String symptoms;
++    private String notes;
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/dtos/AppointmentResponseDTO.java b/src/main/java/com/Digi_Med/Hospital/Management/dtos/AppointmentResponseDTO.java
+index e69de29..c07f2a9 100644
+--- a/src/main/java/com/Digi_Med/Hospital/Management/dtos/AppointmentResponseDTO.java
++++ b/src/main/java/com/Digi_Med/Hospital/Management/dtos/AppointmentResponseDTO.java
+@@ -0,0 +1,24 @@
++package com.Digi_Med.Hospital.Management.dtos;
++
++import lombok.Data;
++
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++import java.time.LocalTime;
++
++@Data
++public class AppointmentResponseDTO {
++    private Long id;
++    private String appointmentNumber;
++    private Long patientId;
++    private String patientName;
++    private Long doctorId;
++    private String doctorName;
++    private String specialization;
++    private LocalDate appointmentDate;
++    private LocalTime appointmentTime;
++    private String status;
++    private String symptoms;
++    private String notes;
++    private LocalDateTime createdAt;
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/dtos/LoginResponse.java b/src/main/java/com/Digi_Med/Hospital/Management/dtos/LoginResponse.java
+index 15e8236..1b4614d 100644
+--- a/src/main/java/com/Digi_Med/Hospital/Management/dtos/LoginResponse.java
++++ b/src/main/java/com/Digi_Med/Hospital/Management/dtos/LoginResponse.java
+@@ -7,6 +7,12 @@ public class LoginResponse {
+     private String role;
+     private String message;
+     private boolean success;
++    private Long userId;
++
++    public LoginResponse(boolean success, String message, String email, String fullName, String role, Long userId) {
++        this(success, message, email, fullName, role);
++        this.userId = userId;
++    }
+ 
+     public LoginResponse(boolean success, String message, String email, String fullName, String role) {
+         this.success = success;
+@@ -31,4 +37,7 @@ public class LoginResponse {
+ 
+     public boolean isSuccess() { return success; }
+     public void setSuccess(boolean success) { this.success = success; }
+-}
+\ No newline at end of file
++
++    public Long getUserId() { return userId; }
++    public void setUserId(Long userId) { this.userId = userId; }
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/dtos/PatientRegistrationRequest.java b/src/main/java/com/Digi_Med/Hospital/Management/dtos/PatientRegistrationRequest.java
+index 89f2d27..83ce763 100644
+--- a/src/main/java/com/Digi_Med/Hospital/Management/dtos/PatientRegistrationRequest.java
++++ b/src/main/java/com/Digi_Med/Hospital/Management/dtos/PatientRegistrationRequest.java
+@@ -22,7 +22,7 @@ public class PatientRegistrationRequest {
+     private String bloodGroup;
+ 
+     @NotBlank(message = "Phone number is required")
+-    @Pattern(regexp = "^[0-9]{10}$", message = "Phone number must be 10 digits")
++    @Pattern(regexp = "^01[3-9][0-9]{8}$", message = "Enter a Bangladesh mobile number like 01712345678")
+     private String phoneNumber;
+ 
+     private String alternatePhone;
+@@ -42,7 +42,7 @@ public class PatientRegistrationRequest {
+     private String state;
+ 
+     @NotBlank(message = "Pincode is required")
+-    @Pattern(regexp = "^[0-9]{6}$", message = "Pincode must be 6 digits")
++    @Pattern(regexp = "^[0-9]{4,6}$", message = "Postcode must be 4 to 6 digits")
+     private String pincode;
+ 
+     @NotBlank(message = "Country is required")
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/dtos/PatientResponseDTO.java b/src/main/java/com/Digi_Med/Hospital/Management/dtos/PatientResponseDTO.java
+index 2de294c..ee1f0f0 100644
+--- a/src/main/java/com/Digi_Med/Hospital/Management/dtos/PatientResponseDTO.java
++++ b/src/main/java/com/Digi_Med/Hospital/Management/dtos/PatientResponseDTO.java
+@@ -18,6 +18,18 @@ public class PatientResponseDTO {
+     private String city;
+     private String status;
+     private LocalDateTime registrationDate;
++    private String alternatePhone;
++    private String addressLine1;
++    private String addressLine2;
++    private String state;
++    private String pincode;
++    private String country;
++    private String emergencyContactName;
++    private String emergencyContactNumber;
++    private String emergencyContactRelation;
++    private String medicalHistory;
++    private String allergies;
++    private String currentMedications;
+ 
+     // Getters and Setters
+     public Long getId() { return id; }
+@@ -61,4 +73,41 @@ public class PatientResponseDTO {
+ 
+     public LocalDateTime getRegistrationDate() { return registrationDate; }
+     public void setRegistrationDate(LocalDateTime registrationDate) { this.registrationDate = registrationDate; }
+-}
+\ No newline at end of file
++
++    public String getAlternatePhone() { return alternatePhone; }
++    public void setAlternatePhone(String alternatePhone) { this.alternatePhone = alternatePhone; }
++
++    public String getAddressLine1() { return addressLine1; }
++    public void setAddressLine1(String addressLine1) { this.addressLine1 = addressLine1; }
++
++    public String getAddressLine2() { return addressLine2; }
++    public void setAddressLine2(String addressLine2) { this.addressLine2 = addressLine2; }
++
++    public String getState() { return state; }
++    public void setState(String state) { this.state = state; }
++
++    public String getPincode() { return pincode; }
++    public void setPincode(String pincode) { this.pincode = pincode; }
++
++    public String getCountry() { return country; }
++    public void setCountry(String country) { this.country = country; }
++
++    public String getEmergencyContactName() { return emergencyContactName; }
++    public void setEmergencyContactName(String emergencyContactName) { this.emergencyContactName = emergencyContactName; }
++
++    public String getEmergencyContactNumber() { return emergencyContactNumber; }
++    public void setEmergencyContactNumber(String emergencyContactNumber) { this.emergencyContactNumber = emergencyContactNumber; }
++
++    public String getEmergencyContactRelation() { return emergencyContactRelation; }
++    public void setEmergencyContactRelation(String emergencyContactRelation) { this.emergencyContactRelation = emergencyContactRelation; }
++
++    public String getMedicalHistory() { return medicalHistory; }
++    public void setMedicalHistory(String medicalHistory) { this.medicalHistory = medicalHistory; }
++
++    public String getAllergies() { return allergies; }
++    public void setAllergies(String allergies) { this.allergies = allergies; }
++
++    public String getCurrentMedications() { return currentMedications; }
++    public void setCurrentMedications(String currentMedications) { this.currentMedications = currentMedications; }
++
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/exception/GlobalExceptionHandler.java b/src/main/java/com/Digi_Med/Hospital/Management/exception/GlobalExceptionHandler.java
+new file mode 100644
+index 0000000..8990acc
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/exception/GlobalExceptionHandler.java
+@@ -0,0 +1,53 @@
++package com.Digi_Med.Hospital.Management.exception;
++
++import org.springframework.http.HttpStatus;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.MethodArgumentNotValidException;
++import org.springframework.web.bind.annotation.ExceptionHandler;
++import org.springframework.web.bind.annotation.RestControllerAdvice;
++
++import java.time.LocalDateTime;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.NoSuchElementException;
++
++/** Turns exceptions into JSON bodies the frontend can show: {status, message, errors?}. */
++@RestControllerAdvice
++public class GlobalExceptionHandler {
++
++    @ExceptionHandler(MethodArgumentNotValidException.class)
++    public ResponseEntity<Map<String, Object>> validation(MethodArgumentNotValidException ex) {
++        Map<String, String> errors = new LinkedHashMap<>();
++        ex.getBindingResult().getFieldErrors().forEach(e -> errors.putIfAbsent(e.getField(), e.getDefaultMessage()));
++        Map<String, Object> body = body(HttpStatus.BAD_REQUEST, errors.size() + " field(s) need attention");
++        body.put("errors", errors);
++        return ResponseEntity.badRequest().body(body);
++    }
++
++    @ExceptionHandler(NoSuchElementException.class)
++    public ResponseEntity<Map<String, Object>> notFound(NoSuchElementException ex) {
++        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(body(HttpStatus.NOT_FOUND, ex.getMessage()));
++    }
++
++    @ExceptionHandler(IllegalStateException.class)
++    public ResponseEntity<Map<String, Object>> conflict(IllegalStateException ex) {
++        return ResponseEntity.status(HttpStatus.CONFLICT).body(body(HttpStatus.CONFLICT, ex.getMessage()));
++    }
++
++    @ExceptionHandler(RuntimeException.class)
++    public ResponseEntity<Map<String, Object>> runtime(RuntimeException ex) {
++        String msg = ex.getMessage() == null ? "Something went wrong" : ex.getMessage();
++        HttpStatus status = msg.toLowerCase().contains("not found") ? HttpStatus.NOT_FOUND
++                : msg.toLowerCase().contains("already") ? HttpStatus.CONFLICT
++                : HttpStatus.BAD_REQUEST;
++        return ResponseEntity.status(status).body(body(status, msg));
++    }
++
++    private Map<String, Object> body(HttpStatus status, String message) {
++        Map<String, Object> b = new LinkedHashMap<>();
++        b.put("status", status.value());
++        b.put("message", message);
++        b.put("timestamp", LocalDateTime.now().toString());
++        return b;
++    }
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/repository/AppointmentRepository.java b/src/main/java/com/Digi_Med/Hospital/Management/repository/AppointmentRepository.java
+index e69de29..a2230df 100644
+--- a/src/main/java/com/Digi_Med/Hospital/Management/repository/AppointmentRepository.java
++++ b/src/main/java/com/Digi_Med/Hospital/Management/repository/AppointmentRepository.java
+@@ -0,0 +1,21 @@
++package com.Digi_Med.Hospital.Management.repository;
++
++import com.Digi_Med.Hospital.Management.models.Appointment;
++import com.Digi_Med.Hospital.Management.models.Doctor;
++import com.Digi_Med.Hospital.Management.models.Patient;
++import org.springframework.data.jpa.repository.JpaRepository;
++import org.springframework.stereotype.Repository;
++
++import java.time.LocalDate;
++import java.time.LocalTime;
++import java.util.List;
++
++@Repository
++public interface AppointmentRepository extends JpaRepository<Appointment, Long> {
++    List<Appointment> findByPatient(Patient patient);
++    List<Appointment> findByDoctor(Doctor doctor);
++    List<Appointment> findByDoctorAndAppointmentDate(Doctor doctor, LocalDate date);
++    List<Appointment> findByAppointmentDate(LocalDate date);
++    boolean existsByDoctorAndAppointmentDateAndAppointmentTimeAndStatusNot(
++            Doctor doctor, LocalDate date, LocalTime time, String status);
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/serviceImpl/AppointmentServicelmpl.java b/src/main/java/com/Digi_Med/Hospital/Management/serviceImpl/AppointmentServiceImpl.java
+similarity index 76%
+rename from src/main/java/com/Digi_Med/Hospital/Management/serviceImpl/AppointmentServicelmpl.java
+rename to src/main/java/com/Digi_Med/Hospital/Management/serviceImpl/AppointmentServiceImpl.java
+index 952eed3..9f76d71 100644
+--- a/src/main/java/com/Digi_Med/Hospital/Management/serviceImpl/AppointmentServicelmpl.java
++++ b/src/main/java/com/Digi_Med/Hospital/Management/serviceImpl/AppointmentServiceImpl.java
+@@ -36,9 +36,14 @@ public class AppointmentServiceImpl implements AppointmentService {
+     @Transactional
+     public AppointmentResponseDTO bookAppointment(AppointmentRequest request) {
+         Patient patient = patientRepository.findById(request.getPatientId())
+-                .orElseThrow(() -> new RuntimeException("Patient not found"));
++                .orElseThrow(() -> new java.util.NoSuchElementException("Patient not found"));
+         Doctor doctor = doctorRepository.findById(request.getDoctorId())
+-                .orElseThrow(() -> new RuntimeException("Doctor not found"));
++                .orElseThrow(() -> new java.util.NoSuchElementException("Doctor not found"));
++
++        if (appointmentRepository.existsByDoctorAndAppointmentDateAndAppointmentTimeAndStatusNot(
++                doctor, request.getAppointmentDate(), request.getAppointmentTime(), "CANCELLED")) {
++            throw new IllegalStateException("That slot was just taken. Please pick another time.");
++        }
+ 
+         Appointment appointment = new Appointment();
+         appointment.setPatient(patient);
+@@ -55,14 +60,14 @@ public class AppointmentServiceImpl implements AppointmentService {
+     @Override
+     public AppointmentResponseDTO getAppointmentById(Long id) {
+         Appointment appointment = appointmentRepository.findById(id)
+-                .orElseThrow(() -> new RuntimeException("Appointment not found"));
++                .orElseThrow(() -> new java.util.NoSuchElementException("Appointment not found"));
+         return convertToResponseDTO(appointment);
+     }
+ 
+     @Override
+     public List<AppointmentResponseDTO> getAppointmentsByPatientId(Long patientId) {
+         Patient patient = patientRepository.findById(patientId)
+-                .orElseThrow(() -> new RuntimeException("Patient not found"));
++                .orElseThrow(() -> new java.util.NoSuchElementException("Patient not found"));
+         return appointmentRepository.findByPatient(patient).stream()
+                 .map(this::convertToResponseDTO)
+                 .collect(Collectors.toList());
+@@ -71,7 +76,7 @@ public class AppointmentServiceImpl implements AppointmentService {
+     @Override
+     public List<AppointmentResponseDTO> getAppointmentsByDoctorId(Long doctorId) {
+         Doctor doctor = doctorRepository.findById(doctorId)
+-                .orElseThrow(() -> new RuntimeException("Doctor not found"));
++                .orElseThrow(() -> new java.util.NoSuchElementException("Doctor not found"));
+         return appointmentRepository.findByDoctor(doctor).stream()
+                 .map(this::convertToResponseDTO)
+                 .collect(Collectors.toList());
+@@ -80,17 +85,24 @@ public class AppointmentServiceImpl implements AppointmentService {
+     @Override
+     public List<AppointmentResponseDTO> getAppointmentsByDoctorAndDate(Long doctorId, LocalDate date) {
+         Doctor doctor = doctorRepository.findById(doctorId)
+-                .orElseThrow(() -> new RuntimeException("Doctor not found"));
++                .orElseThrow(() -> new java.util.NoSuchElementException("Doctor not found"));
+         return appointmentRepository.findByDoctorAndAppointmentDate(doctor, date).stream()
+                 .map(this::convertToResponseDTO)
+                 .collect(Collectors.toList());
+     }
+ 
++    @Override
++    public List<AppointmentResponseDTO> getAppointmentsByDate(LocalDate date) {
++        return appointmentRepository.findByAppointmentDate(date).stream()
++                .map(this::convertToResponseDTO)
++                .collect(Collectors.toList());
++    }
++
+     @Override
+     @Transactional
+     public AppointmentResponseDTO cancelAppointment(Long id) {
+         Appointment appointment = appointmentRepository.findById(id)
+-                .orElseThrow(() -> new RuntimeException("Appointment not found"));
++                .orElseThrow(() -> new java.util.NoSuchElementException("Appointment not found"));
+         appointment.setStatus("CANCELLED");
+         return convertToResponseDTO(appointmentRepository.save(appointment));
+     }
+@@ -99,7 +111,11 @@ public class AppointmentServiceImpl implements AppointmentService {
+     @Transactional
+     public AppointmentResponseDTO rescheduleAppointment(Long id, LocalDate newDate, LocalTime newTime) {
+         Appointment appointment = appointmentRepository.findById(id)
+-                .orElseThrow(() -> new RuntimeException("Appointment not found"));
++                .orElseThrow(() -> new java.util.NoSuchElementException("Appointment not found"));
++        if (appointmentRepository.existsByDoctorAndAppointmentDateAndAppointmentTimeAndStatusNot(
++                appointment.getDoctor(), newDate, newTime, "CANCELLED")) {
++            throw new IllegalStateException("That slot was just taken. Please pick another time.");
++        }
+         appointment.setAppointmentDate(newDate);
+         appointment.setAppointmentTime(newTime);
+         appointment.setStatus("RESCHEDULED");
+@@ -110,7 +126,7 @@ public class AppointmentServiceImpl implements AppointmentService {
+     @Transactional
+     public AppointmentResponseDTO completeAppointment(Long id) {
+         Appointment appointment = appointmentRepository.findById(id)
+-                .orElseThrow(() -> new RuntimeException("Appointment not found"));
++                .orElseThrow(() -> new java.util.NoSuchElementException("Appointment not found"));
+         appointment.setStatus("COMPLETED");
+         return convertToResponseDTO(appointmentRepository.save(appointment));
+     }
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/serviceImpl/PatientServiceImpl.java b/src/main/java/com/Digi_Med/Hospital/Management/serviceImpl/PatientServiceImpl.java
+index f13c837..b815868 100644
+--- a/src/main/java/com/Digi_Med/Hospital/Management/serviceImpl/PatientServiceImpl.java
++++ b/src/main/java/com/Digi_Med/Hospital/Management/serviceImpl/PatientServiceImpl.java
+@@ -8,6 +8,7 @@ import com.Digi_Med.Hospital.Management.models.Role;
+ import com.Digi_Med.Hospital.Management.repository.PatientRepository;
+ import com.Digi_Med.Hospital.Management.repository.UserRepository;
+ import com.Digi_Med.Hospital.Management.services.PatientService;
++import org.springframework.security.crypto.password.PasswordEncoder;
+ import org.springframework.stereotype.Service;
+ import org.springframework.transaction.annotation.Transactional;
+ import java.time.LocalDate;
+@@ -20,10 +21,13 @@ public class PatientServiceImpl implements PatientService {
+ 
+     private final PatientRepository patientRepository;
+     private final UserRepository userRepository;
++    private final PasswordEncoder passwordEncoder;
+ 
+-    public PatientServiceImpl(PatientRepository patientRepository, UserRepository userRepository) {
++    public PatientServiceImpl(PatientRepository patientRepository, UserRepository userRepository,
++                              PasswordEncoder passwordEncoder) {
+         this.patientRepository = patientRepository;
+         this.userRepository = userRepository;
++        this.passwordEncoder = passwordEncoder;
+     }
+ 
+     @Override
+@@ -42,7 +46,7 @@ public class PatientServiceImpl implements PatientService {
+         // Create User
+         User user = new User();
+         user.setEmail(request.getLoginEmail());
+-        user.setPassword(request.getLoginPassword()); // Will encode later
++        user.setPassword(passwordEncoder.encode(request.getLoginPassword()));
+         user.setFullName(request.getFirstName() + " " + request.getLastName());
+         user.setPhoneNumber(request.getPhoneNumber());
+         user.setRole(Role.PATIENT);
+@@ -196,6 +200,18 @@ public class PatientServiceImpl implements PatientService {
+             dto.setAge(age);
+         }
+ 
++        dto.setAlternatePhone(patient.getAlternatePhone());
++        dto.setAddressLine1(patient.getAddressLine1());
++        dto.setAddressLine2(patient.getAddressLine2());
++        dto.setState(patient.getState());
++        dto.setPincode(patient.getPincode());
++        dto.setCountry(patient.getCountry());
++        dto.setEmergencyContactName(patient.getEmergencyContactName());
++        dto.setEmergencyContactNumber(patient.getEmergencyContactNumber());
++        dto.setEmergencyContactRelation(patient.getEmergencyContactRelation());
++        dto.setMedicalHistory(patient.getMedicalHistory());
++        dto.setAllergies(patient.getAllergies());
++        dto.setCurrentMedications(patient.getCurrentMedications());
+         dto.setGender(patient.getGender());
+         dto.setBloodGroup(patient.getBloodGroup());
+         dto.setPhoneNumber(patient.getPhoneNumber());
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/services/AppointmentService.java b/src/main/java/com/Digi_Med/Hospital/Management/services/AppointmentService.java
+new file mode 100644
+index 0000000..f103305
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/services/AppointmentService.java
+@@ -0,0 +1,21 @@
++package com.Digi_Med.Hospital.Management.services;
++
++import com.Digi_Med.Hospital.Management.dtos.AppointmentRequest;
++import com.Digi_Med.Hospital.Management.dtos.AppointmentResponseDTO;
++
++import java.time.LocalDate;
++import java.time.LocalTime;
++import java.util.List;
++
++public interface AppointmentService {
++    AppointmentResponseDTO bookAppointment(AppointmentRequest request);
++    AppointmentResponseDTO getAppointmentById(Long id);
++    List<AppointmentResponseDTO> getAppointmentsByPatientId(Long patientId);
++    List<AppointmentResponseDTO> getAppointmentsByDoctorId(Long doctorId);
++    List<AppointmentResponseDTO> getAppointmentsByDoctorAndDate(Long doctorId, LocalDate date);
++    List<AppointmentResponseDTO> getAppointmentsByDate(LocalDate date);
++    AppointmentResponseDTO cancelAppointment(Long id);
++    AppointmentResponseDTO rescheduleAppointment(Long id, LocalDate newDate, LocalTime newTime);
++    AppointmentResponseDTO completeAppointment(Long id);
++    List<AppointmentResponseDTO> getAllAppointments();
++}
+diff --git a/src/main/resources/application-dev.properties b/src/main/resources/application-dev.properties
+new file mode 100644
+index 0000000..4fc01c8
+--- /dev/null
++++ b/src/main/resources/application-dev.properties
+@@ -0,0 +1,9 @@
++# Run with: ./mvnw spring-boot:run -Dspring-boot.run.profiles=dev
++# In-memory H2 database + demo data, no PostgreSQL needed.
++spring.datasource.url=jdbc:h2:mem:utsho;DB_CLOSE_DELAY=-1
++spring.datasource.username=sa
++spring.datasource.password=
++spring.datasource.driver-class-name=org.h2.Driver
++spring.jpa.properties.hibernate.dialect=org.hibernate.dialect.H2Dialect
++spring.jpa.hibernate.ddl-auto=create-drop
++spring.jpa.show-sql=false

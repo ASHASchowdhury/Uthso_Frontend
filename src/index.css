@@ -1,41 +1,57 @@
+@import '@fontsource/ibm-plex-sans/400.css';
+@import '@fontsource/ibm-plex-sans/500.css';
+@import '@fontsource/ibm-plex-sans/600.css';
+@import '@fontsource/ibm-plex-sans/700.css';
+@import '@fontsource/ibm-plex-serif/500.css';
+@import '@fontsource/ibm-plex-serif/600.css';
+@import '@fontsource/ibm-plex-mono/500.css';
+@import '@fontsource/noto-sans-bengali/400.css';
+@import '@fontsource/noto-sans-bengali/600.css';
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer base {
+  html { -webkit-text-size-adjust: 100%; }
   body {
-    @apply bg-gray-50 dark:bg-gray-900;
+    @apply bg-paper text-ink font-sans text-base antialiased;
+    /* faint ruled-paper texture: the "patient chart" feel */
+    background-image: radial-gradient(rgba(104, 93, 83, 0.06) 1px, transparent 1px);
+    background-size: 22px 22px;
   }
+  h1 { @apply font-serif text-2xl md:text-3xl font-semibold tracking-tight text-ink; }
+  :focus-visible { outline: 2px solid #2F5E5B; outline-offset: 2px; border-radius: 4px; }
+  ::selection { background: #E3ECE8; color: #244A47; }
+  input, select, textarea { @apply font-sans; }
+  [lang='bn'], .bn { @apply font-bangla; line-height: 1.7; letter-spacing: 0; }
+  .num { font-variant-numeric: tabular-nums; }
 }
 
 @layer components {
-  .card-hover {
-    @apply transition-all duration-300 hover:shadow-xl hover:-translate-y-1;
+  .input {
+    @apply w-full min-h-[44px] rounded border border-line-strong bg-card px-3 text-base text-ink
+           placeholder:text-ink-faint transition-[border-color,box-shadow] duration-150
+           hover:border-ink-faint focus:border-teal focus:outline-none focus:ring-2 focus:ring-teal/20;
   }
-  
-  .gradient-bg {
-    @apply bg-gradient-to-r from-blue-600 to-indigo-600;
+  .input[aria-invalid='true'] { @apply border-brick-border ring-2 ring-brick/10; }
+  textarea.input { @apply py-2.5 leading-relaxed; }
+  .label { @apply mb-1.5 block text-sm font-semibold text-ink-muted; }
+  .skeleton {
+    @apply rounded bg-sunk;
+    background-image: linear-gradient(90deg, transparent 0, rgba(255, 253, 249, 0.9) 50%, transparent 100%);
+    background-size: 400px 100%;
+    background-repeat: no-repeat;
+    animation: shimmer 1.3s linear infinite;
   }
-  
-  .gradient-text {
-    @apply bg-gradient-to-r from-blue-600 to-indigo-600 bg-clip-text text-transparent;
+  .link { @apply font-medium text-teal underline decoration-teal/30 underline-offset-2 hover:decoration-teal; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
-}
-
-/* Custom scrollbar */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-
-::-webkit-scrollbar-track {
-  @apply bg-gray-100 dark:bg-gray-800;
-}
-
-::-webkit-scrollbar-thumb {
-  @apply bg-blue-400 rounded-full;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  @apply bg-blue-600;
 }
