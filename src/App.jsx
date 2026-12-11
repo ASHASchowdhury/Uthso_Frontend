@@ -19,6 +19,7 @@ const DoctorsPage = lazy(() => import('./features/doctors/DoctorsPage'));
 const DoctorRegisterPage = lazy(() => import('./features/doctors/DoctorRegisterPage'));
 const DoctorPage = lazy(() => import('./features/doctors/DoctorPage'));
 const AskPage = lazy(() => import('./features/ask/AskPage'));
+const BoardPage = lazy(() => import('./features/board/BoardPage'));
 const SettingsPage = lazy(() => import('./features/misc/pages').then((m) => ({ default: m.SettingsPage })));
 
 const queryClient = new QueryClient({
@@ -67,6 +68,7 @@ const router = createBrowserRouter([
               { path: '/doctors', element: <DoctorsPage /> },
               { path: '/doctors/new', element: <DoctorRegisterPage /> },
               { path: '/doctors/:id', element: <DoctorPage /> },
+              { path: '/board', element: <BoardPage /> },
               { path: '/ask', element: <AskPage /> },
               { path: '/ask/:patientId', element: <AskPage /> },
               { path: '/settings', element: <SettingsPage /> },

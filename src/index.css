@@ -55,3 +55,12 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* Print one prescription: NotesTab marks the card with .printing before window.print(). */
+@media print {
+  body:has(.printing) * { visibility: hidden; }
+  .printing, .printing * { visibility: visible; }
+  .printing { position: absolute; left: 0; top: 0; width: 100%; border: 0 !important; box-shadow: none !important; }
+  .printing .no-print { display: none !important; }
+  .printing .print-only { display: block !important; }
+}

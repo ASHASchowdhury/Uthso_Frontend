@@ -1,25 +1,15 @@
 import { fmtDate, fmtTime, minutesOf } from '../../lib/format';
 
 /**
- * Record-grounded answers. No AI model is connected to the backend yet, so Ask Utsho
- * answers only from fields in the record and cites each one. Swap `answer()` for a call to
- * POST /api/patients/:id/assistant/ask when that endpoint exists.
+ * Record-grounded answers. No language model is connected, so Ask Utsho answers only from
+ * fields already in the record (registration, visits, visit notes, origin result, tumour board)
+ * and says where each answer came from.
  */
 
 const has = (v) => v && String(v).trim() && !/^none( known)?$/i.test(String(v).trim());
-
-export function sourcesFor(p, visits = []) {
-  const s = [
-    { id: 'reg', label: 'Registration record', date: p.registrationDate, field: 'Identity, contact' },
-    { id: 'allergy', label: 'Allergies field', date: p.registrationDate, field: p.allergies || 'not recorded' },
-    { id: 'history', label: 'Medical history', date: p.registrationDate, field: p.medicalHistory || 'not recorded' },
-    { id: 'meds', label: 'Current medicines', date: p.registrationDate, field: p.currentMedications || 'not recorded' },
-  ];
-  visits.forEach((v) => s.push({ id: `v${v.id}`, label: `Visit · ${v.doctorName}`, date: v.appointmentDate, field: v.symptoms || 'Consultation' }));
-  return s.map((x, i) => ({ ...x, n: i + 1 }));
-}
-
-const cite = (sources, id) => sources.find((s) => s.id === id)?.n;
+const clip = (s, n = 220) => (s.length > n ? `${s.slice(0, n).replace(/\s+\S*$/, '')}…` : s);
+const pct = (p) => (p >= 0.995 ? '>99%' : p < 0.005 ? '<1%' : `${Math.round(p * 100)}%`);
+const list = (xs) => (xs.length <= 1 ? xs[0] || '' : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
 
 const sortVisits = (visits) =>
   [...visits].sort((a, b) => (a.appointmentDate + a.appointmentTime).localeCompare(b.appointmentDate + b.appointmentTime));
@@ -33,48 +23,137 @@ export function nextVisit(visits) {
   );
 }
 
-/** 3–5 bullet brief, each bullet ending with its citation numbers. */
-export function brief(p, visits, sources) {
-  const b = [];
-  b.push({ text: `${p.age}-year-old ${p.gender?.toLowerCase()} from ${p.city}, registered ${fmtDate(p.registrationDate)}.`, refs: [cite(sources, 'reg')] });
-  b.push(
-    has(p.allergies)
-      ? { text: `Allergic to ${p.allergies}. Check before prescribing.`, refs: [cite(sources, 'allergy')], alert: true }
-      : { text: p.allergies ? 'No known allergies recorded.' : 'Allergies have not been recorded yet.', refs: [cite(sources, 'allergy')], warn: !p.allergies }
-  );
-  if (has(p.medicalHistory)) b.push({ text: `History: ${p.medicalHistory}`, refs: [cite(sources, 'history')] });
-  if (has(p.currentMedications)) b.push({ text: `Takes ${p.currentMedications}.`, refs: [cite(sources, 'meds')] });
-  const seen = visits.filter((v) => v.status === 'COMPLETED').length;
-  const nv = nextVisit(visits);
-  if (visits.length)
-    b.push({
-      text: `${seen} of ${visits.length} visits completed.${nv ? ` Next: ${fmtDate(nv.appointmentDate)} at ${fmtTime(nv.appointmentTime)} with ${nv.doctorName}.` : ' No upcoming visit booked.'}`,
-      refs: nv ? [cite(sources, `v${nv.id}`)] : [],
-    });
-  return b.slice(0, 5);
+const medLine = (m) => [m.name, m.strength, m.dose, m.timing?.toLowerCase(), m.days && `${m.days} days`].filter(Boolean).join(' ');
+
+/** Everything Ask Utsho may read, gathered once. */
+export function recordOf({ patient: p, visits = [], notes = [], cup = null, board = [] }) {
+  const base = `/patients/${p.id}`;
+  const note = notes[0] || null;
+  const cupResult = cup ? cup.stage2 || cup.stage1 : null;
+  const onBoard = board.find((b) => b.status === 'QUEUED') || null;
+  const decided = board.find((b) => b.status === 'DISCUSSED') || null;
+  return {
+    p,
+    visits,
+    note,
+    cup,
+    cupResult,
+    onBoard,
+    decided,
+    src: {
+      allergy: { label: 'Allergies field', to: `${base}/details` },
+      reg: { label: 'Registration', to: `${base}/details` },
+      history: { label: 'Medical history', to: base },
+      note: note && { label: `Note · Dr. ${note.doctorName} · ${fmtDate(note.createdAt)}`, to: `${base}/notes` },
+      cup: cup && { label: `Origin result · ${cupResult.stage === 2 ? 'with NGS' : 'Day 0'}`, to: `${base}/origin` },
+      board: (onBoard || decided) && { label: `Tumour board · ${fmtDate((onBoard || decided).meetingDate)}`, to: '/board' },
+      visits: { label: 'Visits', to: `${base}/visits` },
+    },
+  };
 }
 
-const RULES = [
-  { re: /allerg/i, fn: (p) => (has(p.allergies) ? [`${p.firstName} is recorded as allergic to ${p.allergies}.`, ['allergy']] : [p.allergies ? 'The record says no known allergies.' : 'Allergies are not recorded. Please ask the patient and update the record.', ['allergy']]) },
-  { re: /medic|drug|taking|tablet/i, fn: (p) => [has(p.currentMedications) ? `Current medicines on the record: ${p.currentMedications}.` : 'No current medicines are recorded.', ['meds']] },
-  { re: /histor|background|past|diagnos/i, fn: (p) => [has(p.medicalHistory) ? `The history on file says: ${p.medicalHistory}` : 'No medical history has been entered.', ['history']] },
-  {
-    re: /next|appoint|visit|when|booked|schedule/i,
-    fn: (p, v) => {
-      const nv = nextVisit(v);
-      return nv
-        ? [`The next visit is ${fmtDate(nv.appointmentDate)} at ${fmtTime(nv.appointmentTime)} with ${nv.doctorName} (${nv.symptoms || 'consultation'}).`, [`v${nv.id}`]]
-        : ['No upcoming visit is booked. You can book one from the Schedule.', []];
-    },
+/* ---------- topics: each returns { text, source, tone? } ---------- */
+const T = {
+  allergy: (r) =>
+    has(r.p.allergies)
+      ? { text: `Allergic to ${r.p.allergies}. Check before prescribing.`, source: r.src.allergy, tone: 'alert' }
+      : { text: r.p.allergies ? 'No known allergies.' : 'Allergies not recorded. Ask before prescribing.', source: r.src.allergy, tone: r.p.allergies ? undefined : 'warn' },
+
+  meds: (r) => {
+    if (r.note?.medicines?.length) return { text: `From the last note: ${r.note.medicines.map(medLine).join('; ')}.`, source: r.src.note };
+    if (has(r.p.currentMedications)) return { text: `Takes ${r.p.currentMedications}.`, source: r.src.reg };
+    return { text: 'No medicines on the record.', source: r.src.reg };
   },
-  { re: /blood/i, fn: (p) => [p.bloodGroup ? `Blood group is ${p.bloodGroup}.` : 'Blood group is not recorded.', ['reg']] },
-  { re: /contact|phone|call|family|emergency/i, fn: (p) => [`Mobile ${p.phoneNumber}.${p.emergencyContactName ? ` Emergency contact: ${p.emergencyContactName} (${p.emergencyContactRelation || 'relation not given'}), ${p.emergencyContactNumber}.` : ' No emergency contact recorded.'}`, ['reg']] },
-  { re: /summar|brief|overview|who/i, fn: (p, v, s) => [brief(p, v, s).map((b) => b.text).join(' '), ['reg', 'allergy', 'history']] },
+
+  last: (r) => {
+    if (r.note?.summary) return { text: clip(r.note.summary), source: r.src.note };
+    const seen = sortVisits(r.visits).filter((v) => v.status === 'COMPLETED').pop();
+    if (seen) return { text: `Last seen ${fmtDate(seen.appointmentDate)} by ${seen.doctorName} for ${seen.symptoms || 'a consultation'}. No note was written.`, source: r.src.visits };
+    return { text: 'No visit has been completed yet.', source: r.src.visits };
+  },
+
+  plan: (r) => {
+    const bits = [];
+    if (r.note?.advice) bits.push(r.note.advice.replace(/\.?$/, '.'));
+    if (r.note?.followUpDate) bits.push(`Follow-up on ${fmtDate(r.note.followUpDate)}.`);
+    if (r.onBoard) bits.push(`On the ${fmtDate(r.onBoard.meetingDate)} tumour board.`);
+    else if (r.decided) bits.push(`Board decided: ${r.decided.decision}`);
+    if (!bits.length) return { text: 'No plan written yet. Add one in a visit note.', source: r.src.note || r.src.visits, tone: 'warn' };
+    return { text: bits.join(' '), source: r.onBoard || r.decided ? r.src.board : r.src.note };
+  },
+
+  origin: (r) => {
+    if (!r.cupResult) return { text: 'No origin assessment yet. Start one from the Origin tab.', source: { label: 'Origin', to: `/patients/${r.p.id}/origin` } };
+    const top = r.cupResult.top3[0];
+    const set = r.cupResult.prediction_set.sites;
+    return {
+      text: `${r.cupResult.stage === 2 ? 'With NGS' : 'At Day 0'}, the model leans ${top.site} (${pct(top.probability)}). Plausible: ${list(set)}. It suggests: ${r.cupResult.recommendation.label.toLowerCase()}. Decision support only.`,
+      source: r.src.cup,
+    };
+  },
+
+  next: (r) => {
+    const nv = nextVisit(r.visits);
+    return nv
+      ? { text: `${fmtDate(nv.appointmentDate)} at ${fmtTime(nv.appointmentTime)} with ${nv.doctorName}.`, source: r.src.visits }
+      : { text: 'Nothing booked.', source: r.src.visits, tone: 'warn' };
+  },
+
+  diagnosis: (r) =>
+    r.note?.diagnosis
+      ? { text: r.note.diagnosis, source: r.src.note }
+      : has(r.p.medicalHistory)
+        ? { text: `History on file: ${r.p.medicalHistory}`, source: r.src.history }
+        : { text: 'No diagnosis or history written yet.', source: r.src.history },
+
+  contact: (r) => ({
+    text: `Mobile ${r.p.phoneNumber}.${r.p.emergencyContactName ? ` Emergency: ${r.p.emergencyContactName} (${r.p.emergencyContactRelation || 'relation not given'}), ${r.p.emergencyContactNumber}.` : ''}`,
+    source: r.src.reg,
+  }),
+
+  blood: (r) => ({ text: r.p.bloodGroup ? `Blood group ${r.p.bloodGroup}.` : 'Blood group not recorded.', source: r.src.reg }),
+};
+
+/** The one-tap questions, in the order shown. */
+export const QUICK = [
+  { id: 'allergy', label: 'Allergies' },
+  { id: 'meds', label: 'Medicines now' },
+  { id: 'last', label: 'Last visit' },
+  { id: 'plan', label: "What's the plan?" },
+  { id: 'origin', label: 'Where did it start?' },
+  { id: 'next', label: 'Next visit' },
 ];
 
-export function answer(question, p, visits, sources) {
-  const rule = RULES.find((r) => r.re.test(question));
-  if (!rule) return { text: `Not found in the record. I can only answer from ${p.firstName}'s registration, history, medicines, allergies and visits.`, refs: [], notFound: true };
-  const [text, ids] = rule.fn(p, visits, sources);
-  return { text, refs: ids.map((id) => cite(sources, id)).filter(Boolean) };
+/** Three lines a doctor reads before walking in. */
+export function glance(r) {
+  const out = [T.allergy(r)];
+  const dx = T.diagnosis(r);
+  out.push(r.cupResult ? T.origin(r) : r.note?.diagnosis ? { ...dx, text: `Diagnosis: ${dx.text}` } : dx);
+  const plan = T.plan(r);
+  if (plan.tone !== 'warn') out.push({ ...plan, text: `Plan: ${plan.text}` });
+  else {
+    const nv = T.next(r);
+    out.push({ ...nv, text: nv.tone === 'warn' ? 'No plan written and nothing booked.' : `Next visit: ${nv.text}` });
+  }
+  return out;
 }
+
+const MATCH = [
+  [/allerg|react/i, 'allergy'],
+  [/medic|drug|taking|tablet|rx|prescri|dose/i, 'meds'],
+  [/origin|primary|start|cup|site|ngs|model/i, 'origin'],
+  [/plan|advice|follow|board|decid/i, 'plan'],
+  [/last|recent|summary of|happened|note/i, 'last'],
+  [/next|appoint|booked|schedule|when/i, 'next'],
+  [/diagnos|histor|background|condition/i, 'diagnosis'],
+  [/contact|phone|call|family|emergency/i, 'contact'],
+  [/blood/i, 'blood'],
+];
+
+export function answer(question, r) {
+  const hit = MATCH.find(([re]) => re.test(question));
+  if (!hit) return { text: `I couldn't find that in ${r.p.firstName}'s record. Try one of the buttons.`, source: null, tone: 'muted' };
+  return T[hit[1]](r);
+}
+
+export const answerTopic = (id, r) => T[id](r);

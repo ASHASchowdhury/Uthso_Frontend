@@ -2,6 +2,7 @@ import clsx from 'clsx';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   CalendarDays,
+  Gavel,
   ChevronUp,
   LogOut,
   Menu,
@@ -25,6 +26,7 @@ const NAV = [
   { to: '/patients', label: 'Patients', icon: Users },
   { to: '/schedule', label: 'Schedule', icon: CalendarDays },
   { to: '/doctors', label: 'Doctors', icon: Stethoscope },
+  { to: '/board', label: 'Tumour board', icon: Gavel },
   { divider: true },
   { to: '/ask', label: 'Ask Utsho', icon: Sparkles },
   { to: '/settings', label: 'Settings', icon: Settings },

@@ -20,7 +20,7 @@ export default function AskPage() {
             <Sparkles className="h-7 w-7" />
           </span>
           <h1>Ask Utsho</h1>
-          <p className="mx-auto mt-2 max-w-md text-ink-muted">Pick a patient. Utsho reads their record and answers with a source for every line.</p>
+          <p className="mx-auto mt-2 max-w-md text-ink-muted">Pick a patient. Tap a question and get a one-line answer from their record, with where it came from.</p>
           <Pulse className="mx-auto my-6 text-teal" width={300} />
           <PatientSearch autoFocus onPick={(p) => navigate(`/ask/${p.id}`)} className="text-left" />
         </div>
@@ -39,7 +39,7 @@ export default function AskPage() {
           </>
         }
       />
-      <Card bodyClass="p-0" className="mx-auto h-[calc(100vh-220px)] min-h-[520px] max-w-3xl overflow-hidden">
+      <Card bodyClass="p-0" className="mx-auto h-[calc(100vh-220px)] min-h-[520px] max-w-2xl overflow-hidden">
         {pq.isPending || vq.isPending ? <div className="p-6"><SkeletonRows /></div> : pq.isError ? <div className="p-6"><ErrorState error={pq.error} onRetry={pq.refetch} what="this record" /></div> : <AskPanel full patient={pq.data} visits={vq.data || []} />}
       </Card>
     </Page>

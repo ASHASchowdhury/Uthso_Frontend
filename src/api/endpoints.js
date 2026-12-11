@@ -1,4 +1,4 @@
-import { get, post, put, del } from './client';
+import { cupGet, cupPost, get, post, put, del } from './client';
 
 // One function per Spring Boot endpoint (Uthso_Backend controllers).
 
@@ -40,4 +40,23 @@ export const appointments = {
   cancel: (id) => post(`/appointments/${id}/cancel`),
   complete: (id) => post(`/appointments/${id}/complete`),
   reschedule: (id, date, time) => put(`/appointments/${id}/reschedule`, null, { params: { date, time } }),
+};
+
+export const notes = {
+  byPatient: (id) => get(`/prescriptions/patient/${id}`),
+  create: (body) => post('/prescriptions', body),
+};
+
+export const board = {
+  list: () => get('/tumour-board'),
+  byPatient: (id) => get(`/tumour-board/patient/${id}`),
+  refer: (body) => post('/tumour-board', body),
+  decide: (id, body) => put(`/tumour-board/${id}/decision`, body),
+};
+
+export const cup = {
+  model: () => cupGet('/model'),
+  cases: (patientId) => cupGet('/cases', { params: { patient_id: String(patientId) } }),
+  stage1: (body) => cupPost('/predict/stage1', body),
+  stage2: (body) => cupPost('/predict/stage2', body),
 };

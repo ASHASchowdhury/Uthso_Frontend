@@ -8,6 +8,7 @@ import {
   Droplet,
   HeartPulse,
   History,
+  NotebookPen,
   Mail,
   MapPin,
   Phone,
@@ -27,6 +28,8 @@ import { Page, Stagger } from '../../components/motion';
 import { Avatar, Button, Card, EmptyState, ErrorState, Skeleton, SkeletonRows, StatusTag, Tabs, Tag } from '../../components/ui';
 import { fmtDate, fmtDay, fmtTime } from '../../lib/format';
 import AskPanel, { AskPanelTitle } from '../ask/AskPanel';
+import NotesTab from '../notes/NotesTab';
+import OriginTab from '../origin/OriginTab';
 import { nextVisit } from '../ask/engine';
 
 const knownNone = (v) => /^none( known)?$/i.test(String(v || '').trim());
@@ -54,7 +57,7 @@ function SafetyStrip({ p }) {
 
 function PatientHeader({ p, actions }) {
   return (
-    <header className="sticky top-0 z-20 -mx-4 mb-5 border-b border-line bg-paper/90 px-4 py-4 backdrop-blur md:-mx-6 md:px-6">
+    <header className="z-20 -mx-4 mb-5 border-b border-line bg-paper/90 px-4 py-4 backdrop-blur md:sticky md:top-0 md:-mx-6 md:px-6">
       <div className="flex flex-wrap items-center gap-4">
         <motion.div initial={{ scale: 0.8, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} transition={{ type: 'spring', stiffness: 300, damping: 20 }}>
           <Avatar name={p.fullName} size={56} />
@@ -169,8 +172,11 @@ function VisitsTable({ visits, patientId }) {
                 <td className="border-b border-line px-4 py-3 text-md">{v.symptoms || '—'}</td>
                 <td className="border-b border-line px-4 py-3"><StatusTag status={v.status} /></td>
                 <td className="border-b border-line px-4 py-3 text-right">
+                  <span className="inline-flex gap-1">
+                    <Button size="sm" variant="quiet" icon={NotebookPen} to={`/patients/${patientId}/notes?write=${v.id}`} aria-label={`Write note for ${fmtDay(v.appointmentDate)} visit`} />
+                  </span>
                   {open && (
-                    <span className="inline-flex gap-1">
+                    <span className="ml-1 inline-flex gap-1">
                       <Button size="sm" variant="secondary" icon={Check} onClick={() => complete.mutate(v.id)} loading={complete.isPending && complete.variables === v.id}>Seen</Button>
                       <Button
                         size="sm"
@@ -247,6 +253,7 @@ export default function RecordPage({ tab: forcedTab }) {
         actions={
           <>
             <Button variant="secondary" icon={Sparkles} onClick={() => setAsk(true)}>Ask Utsho</Button>
+            <Button variant="secondary" icon={NotebookPen} to={`/patients/${p.id}/notes?write=new`}>Write note</Button>
             <Button icon={CalendarPlus} to={`/schedule?book=1&patient=${p.id}`}>Book visit</Button>
           </>
         }
@@ -258,6 +265,8 @@ export default function RecordPage({ tab: forcedTab }) {
         onChange={(t) => navigate(`/patients/${id}${t === 'summary' ? '' : `/${t}`}`)}
         items={[
           { value: 'summary', label: 'Summary' },
+          { value: 'notes', label: 'Notes & Rx' },
+          { value: 'origin', label: 'Origin' },
           { value: 'visits', label: 'Visits', count: visits.length },
           { value: 'details', label: 'Details' },
         ]}
@@ -305,6 +314,10 @@ export default function RecordPage({ tab: forcedTab }) {
             </div>
           </div>
         )}
+
+        {tab === 'notes' && <NotesTab patient={p} visits={visits} />}
+
+        {tab === 'origin' && <OriginTab patient={p} />}
 
         {tab === 'visits' && (
           <Card bodyClass="p-0" title="All visits" actions={<Button size="sm" variant="text" icon={CalendarPlus} to={`/schedule?book=1&patient=${p.id}`}>Book</Button>}>

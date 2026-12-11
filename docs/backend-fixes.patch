@@ -1,3 +1,1793 @@
+diff --git a/cup-service/.gitignore b/cup-service/.gitignore
+new file mode 100644
+index 0000000..7acf4e7
+--- /dev/null
++++ b/cup-service/.gitignore
+@@ -0,0 +1,4 @@
++.venv/
++data/
++__pycache__/
++.pytest_cache/
+diff --git a/cup-service/README.md b/cup-service/README.md
+new file mode 100644
+index 0000000..950f559
+--- /dev/null
++++ b/cup-service/README.md
+@@ -0,0 +1,77 @@
++# Utsho CUP service
++
++Tissue-of-origin prediction for cancer of unknown primary (CUP). It runs as a small FastAPI service next to the Spring Boot backend. The frontend reaches it at `/cup` through the Vite proxy.
++
++**Decision support only, not a diagnosis.** The 90% coverage is an average over past cases and may be lower at a new hospital.
++
++## Run it
++
++```powershell
++cd cup-service
++python -m venv .venv
++.\.venv\Scripts\python -m pip install -r requirements.txt
++.\.venv\Scripts\python -m uvicorn app.main:app --port 8000
++```
++
++Tests: `.\.venv\Scripts\python -m pytest -q`
++
++| Env var | Default | What |
++|---|---|---|
++| `CUP_ARTIFACT_DIR` | `artifacts/demo` | Model folder to load |
++| `CUP_DB` | `data/cup.db` | SQLite file for cases and the prediction log |
++| `CUP_CORS` | `http://localhost:5173` | Allowed browser origins |
++
++## The demo model
++
++`artifacts/demo` is **not** the trained pipeline. It's a naive-Bayes model built from rough marker and mutation frequencies. It was calibrated on 6000 synthetic cases with temperature scaling and split conformal (90%) per stage. A change predictor was then fitted on the same cases. Every response says `demo: true`, and the UI shows a banner. To rebuild it: `python scripts/make_demo_artifact.py`.
++
++## Putting the trained Colab model in
++
++Export the notebook's final model as a folder in format `utsho-cup-linear-v1` and point `CUP_ARTIFACT_DIR` at it:
++
++```
++manifest.json
++  format: "utsho-cup-linear-v1", version, demo: false
++  sites:          8 names, in the model's output order
++  ihc_markers:    17 names
++  gene_universe:  fixed gene list
++  text_fields:    ["clinical_notes", "pathology_report", "pet_ct_report"]
++  text_encoder:   {"type": "clinicalbert", "model": "emilyalsentzer/Bio_ClinicalBERT", "dim": 768}
++                  or {"type": "hashing", "dim": N}
++  stage1:  {temperature, conformal_qhat, target_coverage: 0.9}
++  stage2:  {temperature, conformal_qhat, target_coverage: 0.9}
++  change_predictor: {threshold}
++  metrics: anything you want shown in /model
++stage1.npz   W [n_sites x n_features], b [n_sites]
++             features = for each text field: [embedding (dim), present flag]
++                        then for each IHC marker: [value (+1 / -1 / 0 equivocal), tested flag]
++stage2.npz   gene_rate [n_genes x n_sites]   P(altered | site), strictly between 0 and 1
++             msi_rate, tmb_logmean, tmb_logsd [n_sites]   (log1p(TMB))
++change.npz   w [6], b   logistic over: 1-top1, top1-top2, normalised entropy,
++                        set size / n_sites, missing text fields / 3, IHC tested fraction
++```
++
++If the notebook's Stage-1 head isn't linear, export its logits layer the same way, or swap `Predictor.stage1` for a loader of your own. The rest (calibration, conformal sets, the Stage-2 update and the wait rule) stays the same. ClinicalBERT needs `pip install -r requirements-bert.txt`.
++
++## How a prediction works
++
++- **Stage 1 (Day 0):** logits = `W·x + b`, then softmax(logits / T1).
++- **Stage 2 (NGS):** a Bayesian update of the stored Stage-1 probabilities: `softmax((log p1 + log-likelihood of the NGS) / T2)`. Only tested genes count. An untested gene is `null`, never "not altered". TMB counts less on panels under 1 Mb.
++- **Plausible sites:** every site with `1 - p <= qhat` for that stage. The list is never empty.
++- **Recommendation (Stage 1):** WAIT_FOR_NGS if the change chance is at least the threshold. Otherwise ACT_NOW if one site is plausible, or TUMOUR_BOARD if several are. Stage 2 gives ACT_NOW or TUMOUR_BOARD.
++- **Leakage guard:** words that name a candidate site (lung, renal, pancreatic…) are masked before encoding, and the response lists them in `warnings`.
++
++## API
++
++| Method | Path | |
++|---|---|---|
++| GET | `/health` | `ready`, or 503 with `model_file_missing` / `artifact_invalid` / `clinicalbert_unavailable` |
++| GET | `/model` | Sites, markers, genes, version, demo flag, metrics |
++| POST | `/predict/stage1` | `{patient_id?, clinical_notes?, pathology_report?, pet_ct_report?, ihc: {MARKER: positive\|negative\|equivocal\|null}}` |
++| POST | `/predict/stage2` | `{case_id, ngs: {genes: {GENE: {tested, status: altered\|not_altered}}, panel_size_mb?, tmb?, msi?: MSI-H\|MSS}}` |
++| GET | `/cases?patient_id=` | A patient's cases, newest first |
++| GET | `/cases/{case_id}` | One case with both stages and their inputs |
++
++Errors always come back as `{code, message, errors?}`. A 422 means the inputs need fixing: an unknown gene or marker, an empty report, nothing to predict from, or a tested gene with no result. A 404 means the case wasn't found. A 503 means the model isn't available.
++
++Every case stores its Stage-1 input and result, so Stage 2 updates the stored Stage 1 rather than starting again. Every prediction is written to `prediction_log` with the model version (`version+fingerprint`), a hash of the input, the leading site, the plausible list and the recommendation.
+diff --git a/cup-service/app/__init__.py b/cup-service/app/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/cup-service/app/artifact.py b/cup-service/app/artifact.py
+new file mode 100644
+index 0000000..fbf050f
+--- /dev/null
++++ b/cup-service/app/artifact.py
+@@ -0,0 +1,164 @@
++"""Loads and validates a versioned CUP model artifact directory.
++
++Layout (format "utsho-cup-linear-v1"):
++    manifest.json   sites, markers, gene universe, encoder, per-stage calibration
++    stage1.npz      W (n_sites x n_features), b (n_sites)
++    stage2.npz      gene_rate (n_genes x n_sites), msi_rate, tmb_logmean, tmb_logsd (n_sites each)
++    change.npz      w (n_change_features), b
++"""
++from __future__ import annotations
++
++import hashlib
++import json
++from dataclasses import dataclass
++from pathlib import Path
++
++import numpy as np
++
++FORMAT = "utsho-cup-linear-v1"
++CHANGE_FEATURES = 6  # see model.change_features
++
++
++class ArtifactError(Exception):
++    """The artifact is missing, incomplete or inconsistent."""
++
++    def __init__(self, code: str, message: str):
++        super().__init__(message)
++        self.code = code
++        self.message = message
++
++
++@dataclass(frozen=True)
++class StageCalibration:
++    temperature: float
++    qhat: float
++    target_coverage: float
++
++
++@dataclass(frozen=True)
++class Artifact:
++    path: Path
++    version: str
++    fingerprint: str
++    demo: bool
++    sites: list[str]
++    ihc_markers: list[str]
++    genes: list[str]
++    text_fields: list[str]
++    encoder: dict
++    stage1: StageCalibration
++    stage2: StageCalibration
++    change_threshold: float
++    W1: np.ndarray
++    b1: np.ndarray
++    gene_rate: np.ndarray
++    msi_rate: np.ndarray
++    tmb_logmean: np.ndarray
++    tmb_logsd: np.ndarray
++    change_w: np.ndarray
++    change_b: float
++    metrics: dict
++
++    @property
++    def text_dim(self) -> int:
++        return int(self.encoder["dim"])
++
++    @property
++    def n_features(self) -> int:
++        return len(self.text_fields) * (self.text_dim + 1) + 2 * len(self.ihc_markers)
++
++    def describe(self) -> dict:
++        return {
++            "version": self.version,
++            "fingerprint": self.fingerprint,
++            "demo": self.demo,
++            "sites": self.sites,
++            "ihc_markers": self.ihc_markers,
++            "genes": self.genes,
++            "text_fields": self.text_fields,
++            "encoder": self.encoder["type"],
++            "stage1": {"temperature": self.stage1.temperature, "target_coverage": self.stage1.target_coverage},
++            "stage2": {"temperature": self.stage2.temperature, "target_coverage": self.stage2.target_coverage},
++            "change_threshold": self.change_threshold,
++            "metrics": self.metrics,
++        }
++
++
++def _need(path: Path, name: str) -> Path:
++    p = path / name
++    if not p.is_file():
++        raise ArtifactError("model_file_missing", f"Model file '{name}' is missing from {path}.")
++    return p
++
++
++def _calibration(manifest: dict, stage: str) -> StageCalibration:
++    block = manifest.get(stage) or {}
++    try:
++        t = float(block["temperature"])
++        q = float(block["conformal_qhat"])
++        cov = float(block.get("target_coverage", 0.9))
++    except (KeyError, TypeError, ValueError) as exc:
++        raise ArtifactError("artifact_invalid", f"manifest.{stage} needs temperature and conformal_qhat.") from exc
++    if t <= 0 or not 0 < q <= 1:
++        raise ArtifactError("artifact_invalid", f"manifest.{stage} has an out-of-range temperature or threshold.")
++    return StageCalibration(t, q, cov)
++
++
++def load(path: str | Path) -> Artifact:
++    path = Path(path)
++    if not path.is_dir():
++        raise ArtifactError("model_file_missing", f"Model folder {path} does not exist. Set CUP_ARTIFACT_DIR.")
++
++    manifest_path = _need(path, "manifest.json")
++    try:
++        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
++    except json.JSONDecodeError as exc:
++        raise ArtifactError("artifact_invalid", f"manifest.json is not valid JSON: {exc}") from exc
++    if manifest.get("format") != FORMAT:
++        raise ArtifactError("artifact_invalid", f"Expected format '{FORMAT}', got '{manifest.get('format')}'.")
++
++    files = {"stage1": "stage1.npz", "stage2": "stage2.npz", "change": "change.npz"}
++    paths = {k: _need(path, v) for k, v in files.items()}
++
++    digest = hashlib.sha256(manifest_path.read_bytes())
++    for k in sorted(paths):
++        digest.update(paths[k].read_bytes())
++
++    s1, s2, ch = (np.load(paths[k]) for k in ("stage1", "stage2", "change"))
++    sites, markers, genes = manifest["sites"], manifest["ihc_markers"], manifest["gene_universe"]
++    encoder = manifest["text_encoder"]
++
++    art = Artifact(
++        path=path,
++        version=str(manifest["version"]),
++        fingerprint=digest.hexdigest()[:12],
++        demo=bool(manifest.get("demo", False)),
++        sites=list(sites),
++        ihc_markers=list(markers),
++        genes=list(genes),
++        text_fields=list(manifest.get("text_fields", ["clinical_notes", "pathology_report", "pet_ct_report"])),
++        encoder=encoder,
++        stage1=_calibration(manifest, "stage1"),
++        stage2=_calibration(manifest, "stage2"),
++        change_threshold=float(manifest["change_predictor"]["threshold"]),
++        W1=s1["W"], b1=s1["b"],
++        gene_rate=s2["gene_rate"], msi_rate=s2["msi_rate"],
++        tmb_logmean=s2["tmb_logmean"], tmb_logsd=s2["tmb_logsd"],
++        change_w=ch["w"], change_b=float(ch["b"]),
++        metrics=manifest.get("metrics", {}),
++    )
++
++    n = len(sites)
++    checks = [
++        (art.W1.shape == (n, art.n_features), f"stage1 W should be {(n, art.n_features)}, is {art.W1.shape}"),
++        (art.b1.shape == (n,), "stage1 b has the wrong length"),
++        (art.gene_rate.shape == (len(genes), n), f"stage2 gene_rate should be {(len(genes), n)}"),
++        (art.msi_rate.shape == (n,) and art.tmb_logmean.shape == (n,) and art.tmb_logsd.shape == (n,),
++         "stage2 msi/tmb arrays have the wrong length"),
++        (art.change_w.shape == (CHANGE_FEATURES,), f"change predictor needs {CHANGE_FEATURES} weights"),
++        (bool(np.all((art.gene_rate > 0) & (art.gene_rate < 1))), "gene_rate must be strictly between 0 and 1"),
++    ]
++    for ok, msg in checks:
++        if not ok:
++            raise ArtifactError("artifact_invalid", msg)
++    return art
+diff --git a/cup-service/app/encoders.py b/cup-service/app/encoders.py
+new file mode 100644
+index 0000000..949813e
+--- /dev/null
++++ b/cup-service/app/encoders.py
+@@ -0,0 +1,84 @@
++"""Text encoders. The artifact says which one the model was trained with."""
++from __future__ import annotations
++
++import hashlib
++import re
++
++import numpy as np
++
++TOKEN = re.compile(r"[a-z0-9][a-z0-9\-\+]*")
++
++
++class EncoderError(Exception):
++    """ClinicalBERT (or another encoder) could not be loaded or run."""
++
++    def __init__(self, message: str):
++        super().__init__(message)
++        self.code = "clinicalbert_unavailable"
++        self.message = message
++
++
++def tokens(text: str) -> list[str]:
++    words = TOKEN.findall(text.lower())
++    return words + [f"{a} {b}" for a, b in zip(words, words[1:])]
++
++
++def bucket(term: str, dim: int) -> int:
++    return int.from_bytes(hashlib.md5(term.encode()).digest()[:4], "little") % dim
++
++
++class HashingEncoder:
++    """Bag of unigrams and bigrams hashed into `dim` bins, binary presence."""
++
++    def __init__(self, dim: int):
++        self.dim = dim
++
++    def encode(self, text: str) -> np.ndarray:
++        v = np.zeros(self.dim)
++        for t in tokens(text):
++            v[bucket(t, self.dim)] = 1.0
++        return v
++
++
++class ClinicalBertEncoder:
++    """Mean-pooled last hidden state, the way the notebook embeds reports."""
++
++    def __init__(self, model_name: str, dim: int):
++        self.dim = dim
++        try:
++            import torch  # noqa: F401
++            from transformers import AutoModel, AutoTokenizer
++        except ImportError as exc:
++            raise EncoderError(
++                "ClinicalBERT needs the 'torch' and 'transformers' packages. "
++                "Install them with: pip install -r requirements-bert.txt"
++            ) from exc
++        try:
++            self.tok = AutoTokenizer.from_pretrained(model_name)
++            self.model = AutoModel.from_pretrained(model_name).eval()
++        except Exception as exc:  # network, disk, corrupt weights
++            raise EncoderError(f"ClinicalBERT '{model_name}' failed to load: {exc}") from exc
++        hidden = self.model.config.hidden_size
++        if hidden != dim:
++            raise EncoderError(f"ClinicalBERT gives {hidden}-dim vectors but the artifact expects {dim}.")
++
++    def encode(self, text: str) -> np.ndarray:
++        import torch
++
++        try:
++            batch = self.tok(text, truncation=True, max_length=512, return_tensors="pt")
++            with torch.no_grad():
++                out = self.model(**batch).last_hidden_state
++            mask = batch["attention_mask"].unsqueeze(-1)
++            return ((out * mask).sum(1) / mask.sum(1)).squeeze(0).numpy()
++        except Exception as exc:
++            raise EncoderError(f"ClinicalBERT failed while reading a report: {exc}") from exc
++
++
++def build(spec: dict):
++    kind = spec.get("type")
++    if kind == "hashing":
++        return HashingEncoder(int(spec["dim"]))
++    if kind == "clinicalbert":
++        return ClinicalBertEncoder(spec.get("model", "emilyalsentzer/Bio_ClinicalBERT"), int(spec["dim"]))
++    raise EncoderError(f"Unknown text encoder '{kind}' in the artifact.")
+diff --git a/cup-service/app/main.py b/cup-service/app/main.py
+new file mode 100644
+index 0000000..69bf22d
+--- /dev/null
++++ b/cup-service/app/main.py
+@@ -0,0 +1,207 @@
++"""Utsho CUP tissue-of-origin service.
++
++Run:  uvicorn app.main:app --port 8000
++Env:  CUP_ARTIFACT_DIR (default artifacts/demo), CUP_DB (default data/cup.db), CUP_CORS (comma list)
++"""
++from __future__ import annotations
++
++import json
++import logging
++import os
++from contextlib import asynccontextmanager
++from pathlib import Path
++
++from fastapi import FastAPI, HTTPException, Query, Request
++from fastapi.exceptions import RequestValidationError
++from fastapi.middleware.cors import CORSMiddleware
++from fastapi.responses import JSONResponse
++
++from . import artifact as artifact_mod
++from . import encoders
++from .model import InputProblem, Predictor
++from .schemas import Stage1Request, Stage2Request
++from .store import Store
++
++ROOT = Path(__file__).resolve().parent.parent
++log = logging.getLogger("utsho.cup")
++logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
++
++DISCLAIMER = (
++    "Decision support only, not a diagnosis. The 90% coverage is an average over past cases "
++    "and may be lower at a new hospital."
++)
++
++
++class ModelUnavailable(Exception):
++    def __init__(self, code: str, message: str):
++        self.code, self.message = code, message
++
++
++class State:
++    predictor: Predictor | None = None
++    error: ModelUnavailable | None = None
++    store: Store | None = None
++
++
++state = State()
++
++
++def load_model() -> None:
++    path = os.environ.get("CUP_ARTIFACT_DIR", str(ROOT / "artifacts" / "demo"))
++    try:
++        art = artifact_mod.load(path)
++        enc = encoders.build(art.encoder)
++        state.predictor, state.error = Predictor(art, enc), None
++        log.info("Loaded CUP model %s (%s)%s", art.version, art.fingerprint, " [DEMO]" if art.demo else "")
++    except (artifact_mod.ArtifactError, encoders.EncoderError) as exc:
++        state.predictor, state.error = None, ModelUnavailable(exc.code, exc.message)
++        log.error("CUP model not loaded: %s", exc.message)
++
++
++@asynccontextmanager
++async def lifespan(_: FastAPI):
++    state.store = Store(os.environ.get("CUP_DB", str(ROOT / "data" / "cup.db")))
++    load_model()
++    yield
++
++
++app = FastAPI(title="Utsho CUP service", version="1.0.0", lifespan=lifespan)
++app.add_middleware(
++    CORSMiddleware,
++    allow_origins=os.environ.get("CUP_CORS", "http://localhost:5173").split(","),
++    allow_methods=["GET", "POST"],
++    allow_headers=["*"],
++)
++
++
++# ---------- errors: one shape everywhere {code, message, errors?} ----------
++@app.exception_handler(InputProblem)
++async def _input(_: Request, exc: InputProblem):
++    n = len(exc.errors)
++    return JSONResponse(status_code=422, content={
++        "code": "invalid_input", "message": f"{n} input{'s' if n > 1 else ''} need attention", "errors": exc.errors,
++    })
++
++
++@app.exception_handler(RequestValidationError)
++async def _validation(_: Request, exc: RequestValidationError):
++    errors = {".".join(str(p) for p in e["loc"] if p != "body"): e["msg"] for e in exc.errors()}
++    return JSONResponse(status_code=422, content={
++        "code": "invalid_input", "message": f"{len(errors)} input(s) need attention", "errors": errors,
++    })
++
++
++@app.exception_handler(ModelUnavailable)
++async def _unavailable(_: Request, exc: ModelUnavailable):
++    return JSONResponse(status_code=503, content={"code": exc.code, "message": exc.message})
++
++
++@app.exception_handler(encoders.EncoderError)
++async def _encoder(_: Request, exc: encoders.EncoderError):
++    return JSONResponse(status_code=503, content={"code": exc.code, "message": exc.message})
++
++
++def predictor() -> Predictor:
++    if state.predictor is None:
++        raise state.error or ModelUnavailable("model_not_loaded", "The CUP model is not loaded.")
++    return state.predictor
++
++
++def public(result: dict | None) -> dict | None:
++    if result is None:
++        return None
++    return {k: v for k, v in result.items() if not k.startswith("_")}
++
++
++def model_block(version: str) -> dict:
++    p = state.predictor
++    return {"version": version, "demo": bool(p and p.art.demo), "current": bool(p and version == model_tag(p))}
++
++
++def model_tag(p: Predictor) -> str:
++    return f"{p.art.version}+{p.art.fingerprint}"
++
++
++def case_view(row: dict) -> dict:
++    s1 = json.loads(row["stage1_result"])
++    s2 = json.loads(row["stage2_result"]) if row["stage2_result"] else None
++    return {
++        "case_id": row["id"],
++        "patient_id": row["patient_id"],
++        "stage": row["stage"],
++        "created_at": row["created_at"],
++        "updated_at": row["updated_at"],
++        "stage1": {**public(s1), "model": model_block(row["stage1_model"])},
++        "stage2": {**public(s2), "model": model_block(row["stage2_model"])} if s2 else None,
++        "stage1_input": json.loads(row["stage1_input"]),
++        "stage2_input": json.loads(row["stage2_input"]) if row["stage2_input"] else None,
++        "disclaimer": DISCLAIMER,
++    }
++
++
++# ---------- routes ----------
++@app.get("/health")
++def health():
++    if state.predictor:
++        return {"status": "ready", "model": model_tag(state.predictor), "demo": state.predictor.art.demo}
++    err = state.error
++    return JSONResponse(status_code=503, content={
++        "status": "model_unavailable", "code": err.code if err else "model_not_loaded",
++        "message": err.message if err else "Not loaded yet.",
++    })
++
++
++@app.get("/model")
++def model_info():
++    p = predictor()
++    return {**p.art.describe(), "tag": model_tag(p), "disclaimer": DISCLAIMER}
++
++
++@app.post("/predict/stage1", status_code=201)
++def predict_stage1(req: Stage1Request):
++    p = predictor()
++    result = p.stage1(req)
++    payload = req.model_dump()
++    case_id = state.store.create(req.patient_id, payload, result, model_tag(p))
++    log.info("stage1 case=%s patient=%s top1=%s set=%s rec=%s", case_id, req.patient_id,
++             result["top3"][0]["site"], result["prediction_set"]["sites"], result["recommendation"]["code"])
++    return case_view(state.store.get(case_id))
++
++
++@app.post("/predict/stage2")
++def predict_stage2(req: Stage2Request):
++    p = predictor()
++    row = state.store.get(req.case_id)
++    if not row:
++        raise HTTPException(404, detail={"code": "case_not_found", "message": f"No case {req.case_id}."})
++    stage1 = json.loads(row["stage1_result"])
++    result = p.stage2(stage1, req.ngs)
++    if row["stage1_model"] != model_tag(p):
++        result["warnings"].append(
++            "Stage 1 was scored with an older model version. The update uses its stored probabilities."
++        )
++    state.store.add_stage2(req.case_id, req.model_dump(), result, model_tag(p))
++    c = result["comparison"]
++    log.info("stage2 case=%s top1 %s->%s set %s->%s", req.case_id, c["stage1_top1"], c["stage2_top1"],
++             c["set_before"], c["set_after"])
++    return case_view(state.store.get(req.case_id))
++
++
++@app.get("/cases")
++def list_cases(patient_id: str | None = Query(None), limit: int = Query(50, ge=1, le=200)):
++    rows = state.store.for_patient(patient_id) if patient_id else state.store.recent(limit)
++    return [case_view(r) for r in rows]
++
++
++@app.get("/cases/{case_id}")
++def get_case(case_id: str):
++    row = state.store.get(case_id)
++    if not row:
++        raise HTTPException(404, detail={"code": "case_not_found", "message": f"No case {case_id}."})
++    return case_view(row)
++
++
++@app.exception_handler(HTTPException)
++async def _http(_: Request, exc: HTTPException):
++    body = exc.detail if isinstance(exc.detail, dict) else {"code": "error", "message": str(exc.detail)}
++    return JSONResponse(status_code=exc.status_code, content=body)
+diff --git a/cup-service/app/model.py b/cup-service/app/model.py
+new file mode 100644
+index 0000000..a1a5ba6
+--- /dev/null
++++ b/cup-service/app/model.py
+@@ -0,0 +1,300 @@
++"""Stage 1 / Stage 2 inference, calibration, conformal sets and the wait-for-NGS rule."""
++from __future__ import annotations
++
++import math
++import re
++from dataclasses import dataclass, field
++
++import numpy as np
++
++from .artifact import Artifact
++from .schemas import NgsInput, Stage1Request
++
++TEXT_LABELS = {
++    "clinical_notes": "Clinical notes",
++    "pathology_report": "Pathology report",
++    "pet_ct_report": "PET-CT report",
++}
++
++# Words that name a candidate primary. Masked before encoding so a report that
++# already states the answer cannot leak it into the model.
++LEAKAGE_TERMS = {
++    "Lung": r"lung|pulmonary|bronch\w*|nsclc|sclc",
++    "Breast": r"breast|mammary|ductal carcinoma|lobular carcinoma",
++    "Colorectal": r"colon|colonic|colorectal|rectal|rectum|sigmoid|caecal|cecal",
++    "Pancreatobiliary": r"pancrea\w*|biliary|cholangio\w*|gallbladder|ampullary",
++    "Ovary": r"ovary|ovarian|fallopian|adnexal",
++    "Prostate": r"prostate|prostatic",
++    "Kidney": r"kidney|renal",
++    "Melanoma": r"melanoma",
++}
++LEAKAGE_RE = re.compile(r"\b(" + "|".join(LEAKAGE_TERMS.values()) + r")\b", re.IGNORECASE)
++
++
++class InputProblem(Exception):
++    """Request is well-formed JSON but clinically unusable. Maps to HTTP 422."""
++
++    def __init__(self, errors: dict[str, str]):
++        super().__init__("; ".join(f"{k}: {v}" for k, v in errors.items()))
++        self.errors = errors
++
++
++def softmax(z: np.ndarray) -> np.ndarray:
++    z = z - z.max()
++    e = np.exp(z)
++    return e / e.sum()
++
++
++def conformal_set(p: np.ndarray, qhat: float, sites: list[str]) -> list[str]:
++    """LAC sets: keep every site whose non-conformity 1 - p is within the stage threshold."""
++    keep = [i for i in np.argsort(-p) if 1 - p[i] <= qhat]
++    if not keep:
++        keep = [int(np.argmax(p))]
++    return [sites[i] for i in keep]
++
++
++@dataclass
++class Prepared:
++    texts: dict[str, str]
++    ihc: dict[str, str]
++    warnings: list[str] = field(default_factory=list)
++
++
++class Predictor:
++    def __init__(self, art: Artifact, encoder):
++        self.art = art
++        self.encoder = encoder
++
++    # ---------- Stage 1 ----------
++    def prepare_stage1(self, req: Stage1Request) -> Prepared:
++        errors: dict[str, str] = {}
++        texts: dict[str, str] = {}
++        warnings: list[str] = []
++        for f in self.art.text_fields:
++            raw = getattr(req, f, None)
++            if raw is None:
++                continue
++            if not raw.strip():
++                errors[f] = f"{TEXT_LABELS.get(f, f)} is empty. Leave it out if it isn't available yet."
++                continue
++            masked, hits = LEAKAGE_RE.subn("[site]", raw)
++            if hits:
++                found = sorted({m.lower() for m in LEAKAGE_RE.findall(raw)})
++                warnings.append(
++                    f"{TEXT_LABELS.get(f, f)} mentions a candidate site ({', '.join(found)}). "
++                    "Those words were hidden from the model, so a report can't hand it the answer."
++                )
++            texts[f] = masked
++
++        unknown = sorted(set(req.ihc) - set(self.art.ihc_markers))
++        if unknown:
++            errors["ihc"] = f"Unknown IHC marker(s): {', '.join(unknown)}. Expected: {', '.join(self.art.ihc_markers)}."
++        ihc = {m: v for m, v in req.ihc.items() if v is not None and m in self.art.ihc_markers}
++
++        if not texts and not ihc and not errors:
++            errors["inputs"] = "Add at least one report or one IHC result before asking for a prediction."
++        if errors:
++            raise InputProblem(errors)
++        return Prepared(texts, ihc, warnings)
++
++    def features(self, prep: Prepared) -> np.ndarray:
++        parts = []
++        for f in self.art.text_fields:
++            if f in prep.texts:
++                parts += [self.encoder.encode(prep.texts[f]), [1.0]]
++            else:
++                parts += [np.zeros(self.art.text_dim), [0.0]]
++        value = {"positive": 1.0, "negative": -1.0, "equivocal": 0.0}
++        for m in self.art.ihc_markers:
++            v = prep.ihc.get(m)
++            parts.append([value[v] if v else 0.0, 1.0 if v else 0.0])
++        return np.concatenate([np.asarray(p, dtype=float) for p in parts])
++
++    def stage1(self, req: Stage1Request) -> dict:
++        prep = self.prepare_stage1(req)
++        x = self.features(prep)
++        logits = self.art.W1 @ x + self.art.b1
++        p = softmax(logits / self.art.stage1.temperature)
++        pset = conformal_set(p, self.art.stage1.qhat, self.art.sites)
++        present = self.inputs_present(prep, None)
++        chance = self.change_chance(p, pset, present)
++        return {
++            "stage": 1,
++            "probabilities": self._ranked(p),
++            "top3": self._ranked(p)[:3],
++            "prediction_set": self._set_block(pset, self.art.stage1),
++            "ngs_change_chance": round(chance, 4),
++            "recommendation": self.recommend(1, chance, pset),
++            "inputs_present": present,
++            "inputs_missing": self._missing(present),
++            "warnings": prep.warnings,
++            "_p": p.tolist(),
++        }
++
++    # ---------- Stage 2 ----------
++    def prepare_ngs(self, ngs: NgsInput) -> tuple[dict[str, float | None], list[str]]:
++        unknown = sorted(set(ngs.genes) - set(self.art.genes))
++        if unknown:
++            raise InputProblem({"ngs.genes": f"Gene(s) not in the model's gene list: {', '.join(unknown)}."})
++        warnings: list[str] = []
++        calls: dict[str, float | None] = {g: None for g in self.art.genes}  # untested stays None, never 0
++        for g, call in ngs.genes.items():
++            if not call.tested:
++                if call.status is not None:
++                    warnings.append(f"{g} was marked as not on the panel, so its result was ignored.")
++                continue
++            if call.status is None:
++                raise InputProblem({f"ngs.genes.{g}": f"{g} is marked as tested but has no result."})
++            calls[g] = 1.0 if call.status == "altered" else 0.0
++        if all(v is None for v in calls.values()) and ngs.tmb is None and ngs.msi is None:
++            raise InputProblem({"ngs": "The NGS report has no tested genes, TMB or MSI. Nothing to update with."})
++        return calls, warnings
++
++    def ngs_loglik(self, calls: dict[str, float | None], ngs: NgsInput) -> np.ndarray:
++        a = self.art
++        ll = np.zeros(len(a.sites))
++        for i, g in enumerate(a.genes):
++            v = calls[g]
++            if v is None:
++                continue
++            r = a.gene_rate[i]
++            ll += np.log(r) if v == 1.0 else np.log(1 - r)
++        if ngs.msi is not None:
++            ll += np.log(a.msi_rate) if ngs.msi == "MSI-H" else np.log(1 - a.msi_rate)
++        if ngs.tmb is not None:
++            # Small panels estimate TMB poorly, so their TMB counts for less.
++            weight = min(1.0, (ngs.panel_size_mb or 1.0) / 1.0)
++            z = (math.log1p(ngs.tmb) - a.tmb_logmean) / a.tmb_logsd
++            ll += weight * (-0.5 * z**2 - np.log(a.tmb_logsd))
++        return ll
++
++    def stage2(self, stage1_result: dict, ngs: NgsInput) -> dict:
++        calls, warnings = self.prepare_ngs(ngs)
++        prior = np.asarray(stage1_result["_p"], dtype=float)
++        if prior.shape != (len(self.art.sites),):
++            raise InputProblem({"case_id": "This case was scored with a model that has a different site list."})
++        ll = self.ngs_loglik(calls, ngs)
++        p = softmax((np.log(np.clip(prior, 1e-12, 1)) + ll) / self.art.stage2.temperature)
++        pset = conformal_set(p, self.art.stage2.qhat, self.art.sites)
++
++        before_set = stage1_result["prediction_set"]["sites"]
++        before_top = stage1_result["top3"][0]["site"]
++        after_top = self.art.sites[int(np.argmax(p))]
++        tested = sum(v is not None for v in calls.values())
++        present = dict(stage1_result["inputs_present"])
++        present["ngs"] = {
++            "tested_genes": tested,
++            "of": len(self.art.genes),
++            "altered": [g for g, v in calls.items() if v == 1.0],
++            "tmb": ngs.tmb is not None,
++            "msi": ngs.msi is not None,
++            "panel_size_mb": ngs.panel_size_mb,
++        }
++        shift = {
++            s: round(float(p[i] - prior[i]), 4) for i, s in enumerate(self.art.sites)
++        }
++        return {
++            "stage": 2,
++            "probabilities": self._ranked(p),
++            "top3": self._ranked(p)[:3],
++            "prediction_set": self._set_block(pset, self.art.stage2),
++            "ngs_change_chance": None,
++            "recommendation": self.recommend(2, None, pset),
++            "inputs_present": present,
++            "inputs_missing": self._missing(present),
++            "warnings": warnings,
++            "comparison": {
++                "stage1_top1": before_top,
++                "stage2_top1": after_top,
++                "top1_changed": before_top != after_top,
++                "set_before": before_set,
++                "set_after": pset,
++                "set_shrank": len(pset) < len(before_set),
++                "probability_shift": shift,
++            },
++            "_p": p.tolist(),
++        }
++
++    # ---------- wait-for-NGS ----------
++    def change_features(self, p: np.ndarray, pset: list[str], present: dict) -> np.ndarray:
++        s = np.sort(p)[::-1]
++        entropy = float(-(p * np.log(np.clip(p, 1e-12, 1))).sum() / math.log(len(p)))
++        missing = sum(not present[f] for f in self.art.text_fields)
++        return np.array([
++            1 - s[0],
++            s[0] - s[1],
++            entropy,
++            len(pset) / len(p),
++            missing / len(self.art.text_fields),
++            present["ihc"]["tested"] / present["ihc"]["of"],
++        ])
++
++    def change_chance(self, p: np.ndarray, pset: list[str], present: dict) -> float:
++        z = float(self.art.change_w @ self.change_features(p, pset, present) + self.art.change_b)
++        return 1 / (1 + math.exp(-z))
++
++    def recommend(self, stage: int, chance: float | None, pset: list[str]) -> dict:
++        n = len(pset)
++        sites = " and ".join(pset) if n <= 2 else ", ".join(pset[:-1]) + f" and {pset[-1]}"
++        if stage == 1 and chance is not None and chance >= self.art.change_threshold:
++            return {
++                "code": "WAIT_FOR_NGS",
++                "label": "Wait for NGS",
++                "reason": f"There is a real chance ({_odds(chance)}) that NGS changes the leading site "
++                          f"or narrows the list. If treatment can safely wait, wait.",
++            }
++        if n == 1:
++            extra = f" NGS {_unlikely(chance)} to change this ({_odds(chance)})." if chance is not None else ""
++            return {
++                "code": "ACT_NOW",
++                "label": "Act now",
++                "reason": f"Only {pset[0]} is plausible at the 90% coverage target.{extra}",
++            }
++        extra = f" NGS {_unlikely(chance)} to settle it ({_odds(chance)})." if chance is not None else ""
++        return {
++            "code": "TUMOUR_BOARD",
++            "label": "Take to tumour board",
++            "reason": f"{n} sites are still plausible: {sites}.{extra} A team decision is safer than the model's top pick.",
++        }
++
++    # ---------- helpers ----------
++    def inputs_present(self, prep: Prepared, ngs) -> dict:
++        out = {f: f in prep.texts for f in self.art.text_fields}
++        out["ihc"] = {
++            "tested": len(prep.ihc),
++            "of": len(self.art.ihc_markers),
++            "positive": [m for m, v in prep.ihc.items() if v == "positive"],
++        }
++        out["ngs"] = None
++        return out
++
++    def _missing(self, present: dict) -> list[str]:
++        miss = [TEXT_LABELS.get(f, f) for f in self.art.text_fields if not present[f]]
++        if present["ihc"]["tested"] == 0:
++            miss.append("IHC panel")
++        elif present["ihc"]["tested"] < present["ihc"]["of"]:
++            miss.append(f"{present['ihc']['of'] - present['ihc']['tested']} IHC markers not done")
++        if not present.get("ngs"):
++            miss.append("NGS")
++        return miss
++
++    def _ranked(self, p: np.ndarray) -> list[dict]:
++        order = np.argsort(-p)
++        return [{"site": self.art.sites[i], "probability": round(float(p[i]), 4)} for i in order]
++
++    @staticmethod
++    def _set_block(pset: list[str], cal) -> dict:
++        return {"sites": pset, "target_coverage": cal.target_coverage, "threshold": round(1 - cal.qhat, 4)}
++
++
++def _unlikely(chance: float) -> str:
++    return "is unlikely" if chance < 0.25 else "is less likely than not"
++
++
++def _odds(chance: float | None) -> str:
++    """Same wording as the frontend's inWords(): small chances out of 100, larger ones out of 10."""
++    if chance is None:
++        return ""
++    if chance < 0.1:
++        return f"about {max(1, round(chance * 100))} in 100"
++    return f"about {min(10, round(chance * 10))} in 10"
+diff --git a/cup-service/app/schemas.py b/cup-service/app/schemas.py
+new file mode 100644
+index 0000000..ef803a7
+--- /dev/null
++++ b/cup-service/app/schemas.py
+@@ -0,0 +1,32 @@
++from __future__ import annotations
++
++from typing import Literal, Optional
++
++from pydantic import BaseModel, Field
++
++IhcValue = Optional[Literal["positive", "negative", "equivocal"]]
++
++
++class Stage1Request(BaseModel):
++    patient_id: Optional[str] = Field(None, max_length=64)
++    clinical_notes: Optional[str] = Field(None, max_length=20000)
++    pathology_report: Optional[str] = Field(None, max_length=20000)
++    pet_ct_report: Optional[str] = Field(None, max_length=20000)
++    ihc: dict[str, IhcValue] = Field(default_factory=dict, description="Marker -> result; leave out or null if not done")
++
++
++class GeneCall(BaseModel):
++    tested: bool = Field(..., description="Was this gene on the panel?")
++    status: Optional[Literal["altered", "not_altered"]] = None
++
++
++class NgsInput(BaseModel):
++    genes: dict[str, GeneCall] = Field(default_factory=dict)
++    panel_size_mb: Optional[float] = Field(None, gt=0, le=60)
++    tmb: Optional[float] = Field(None, ge=0, le=500, description="mutations per megabase")
++    msi: Optional[Literal["MSI-H", "MSS"]] = None
++
++
++class Stage2Request(BaseModel):
++    case_id: str
++    ngs: NgsInput
+diff --git a/cup-service/app/store.py b/cup-service/app/store.py
+new file mode 100644
+index 0000000..4753b9c
+--- /dev/null
++++ b/cup-service/app/store.py
+@@ -0,0 +1,100 @@
++"""SQLite storage: one row per case (Stage 1 kept so Stage 2 can update it) and a prediction log."""
++from __future__ import annotations
++
++import hashlib
++import json
++import sqlite3
++import threading
++import uuid
++from datetime import datetime, timezone
++from pathlib import Path
++
++SCHEMA = """
++CREATE TABLE IF NOT EXISTS cases (
++    id TEXT PRIMARY KEY,
++    patient_id TEXT,
++    created_at TEXT NOT NULL,
++    updated_at TEXT NOT NULL,
++    stage INTEGER NOT NULL,
++    stage1_input TEXT NOT NULL,
++    stage1_result TEXT NOT NULL,
++    stage1_model TEXT NOT NULL,
++    stage2_input TEXT,
++    stage2_result TEXT,
++    stage2_model TEXT
++);
++CREATE INDEX IF NOT EXISTS cases_patient ON cases(patient_id);
++CREATE TABLE IF NOT EXISTS prediction_log (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    ts TEXT NOT NULL,
++    case_id TEXT NOT NULL,
++    stage INTEGER NOT NULL,
++    model_version TEXT NOT NULL,
++    input_sha256 TEXT NOT NULL,
++    top1 TEXT NOT NULL,
++    prediction_set TEXT NOT NULL,
++    recommendation TEXT NOT NULL,
++    result TEXT NOT NULL
++);
++"""
++
++
++def now() -> str:
++    return datetime.now(timezone.utc).isoformat(timespec="seconds")
++
++
++class Store:
++    def __init__(self, path: str | Path):
++        Path(path).parent.mkdir(parents=True, exist_ok=True) if str(path) != ":memory:" else None
++        self.db = sqlite3.connect(str(path), check_same_thread=False)
++        self.db.row_factory = sqlite3.Row
++        self.db.executescript(SCHEMA)
++        self.lock = threading.Lock()
++
++    def _log(self, case_id: str, stage: int, model: str, payload: dict, result: dict) -> None:
++        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
++        self.db.execute(
++            "INSERT INTO prediction_log (ts, case_id, stage, model_version, input_sha256, top1, prediction_set, "
++            "recommendation, result) VALUES (?,?,?,?,?,?,?,?,?)",
++            (now(), case_id, stage, model, digest, result["top3"][0]["site"],
++             json.dumps(result["prediction_set"]["sites"]), result["recommendation"]["code"], json.dumps(result)),
++        )
++
++    def create(self, patient_id: str | None, payload: dict, result: dict, model: str) -> str:
++        case_id = "cup_" + uuid.uuid4().hex[:10]
++        with self.lock, self.db:
++            t = now()
++            self.db.execute(
++                "INSERT INTO cases (id, patient_id, created_at, updated_at, stage, stage1_input, stage1_result, "
++                "stage1_model) VALUES (?,?,?,?,1,?,?,?)",
++                (case_id, patient_id, t, t, json.dumps(payload), json.dumps(result), model),
++            )
++            self._log(case_id, 1, model, payload, result)
++        return case_id
++
++    def add_stage2(self, case_id: str, payload: dict, result: dict, model: str) -> None:
++        with self.lock, self.db:
++            self.db.execute(
++                "UPDATE cases SET stage=2, updated_at=?, stage2_input=?, stage2_result=?, stage2_model=? WHERE id=?",
++                (now(), json.dumps(payload), json.dumps(result), model, case_id),
++            )
++            self._log(case_id, 2, model, payload, result)
++
++    def get(self, case_id: str) -> dict | None:
++        row = self.db.execute("SELECT * FROM cases WHERE id=?", (case_id,)).fetchone()
++        return dict(row) if row else None
++
++    def for_patient(self, patient_id: str) -> list[dict]:
++        rows = self.db.execute(
++            "SELECT * FROM cases WHERE patient_id=? ORDER BY created_at DESC", (patient_id,)
++        ).fetchall()
++        return [dict(r) for r in rows]
++
++    def recent(self, limit: int = 50) -> list[dict]:
++        rows = self.db.execute("SELECT * FROM cases ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
++        return [dict(r) for r in rows]
++
++    def log_count(self, case_id: str | None = None) -> int:
++        if case_id:
++            return self.db.execute("SELECT COUNT(*) FROM prediction_log WHERE case_id=?", (case_id,)).fetchone()[0]
++        return self.db.execute("SELECT COUNT(*) FROM prediction_log").fetchone()[0]
+diff --git a/cup-service/artifacts/demo/change.npz b/cup-service/artifacts/demo/change.npz
+new file mode 100644
+index 0000000000000000000000000000000000000000..15c3bdb548d7b59d37c7053a7ee67f1baf09700f
+GIT binary patch
+literal 427
+zcmWIWW@gc4U|`??VnqhMlf3u-Ljfy;2t&DEUO^=zg8;(@pfm`SLnwyXZ^U0o3!FR=
+za4cZ$yh%}WVwU7BU6409ZQ;7b3+7FW4+)wwLwtVxlu2Ad<=$sB{aCxi(^bTlF#VKD
+zvzleawUtYRVO?#s|C`H~63PN@Ptged5dGo6;{F`><#(PIJm9I8ta!S6!(r*&b6&@v
+zkH2Go{O^*fCzd__#t?wwTKyBID6UO{xwZr9N-s)X3vnysI_*6=NoG>{Zx{o-8JTn$
+zPy-AUCZO<Ph1v$98W=$&IQY=DfLsl77|4;RTGjzYz<vnuW@Q7i8JK`D4M^*QO#=X7
+C;D##z
+
+literal 0
+HcmV?d00001
+
+diff --git a/cup-service/artifacts/demo/manifest.json b/cup-service/artifacts/demo/manifest.json
+new file mode 100644
+index 0000000..21feeea
+--- /dev/null
++++ b/cup-service/artifacts/demo/manifest.json
+@@ -0,0 +1,100 @@
++{
++  "format": "utsho-cup-linear-v1",
++  "version": "demo-2026.12",
++  "demo": true,
++  "note": "Synthetic demo model. Replace with the artifact exported from CUP_multimodal_pipeline.",
++  "sites": [
++    "Lung",
++    "Breast",
++    "Colorectal",
++    "Pancreatobiliary",
++    "Ovary",
++    "Prostate",
++    "Kidney",
++    "Melanoma"
++  ],
++  "ihc_markers": [
++    "CK7",
++    "CK20",
++    "TTF1",
++    "NAPSIN_A",
++    "CDX2",
++    "SATB2",
++    "GATA3",
++    "ER",
++    "PR",
++    "MAMMAGLOBIN",
++    "PAX8",
++    "WT1",
++    "PSA",
++    "NKX3_1",
++    "SOX10",
++    "MELAN_A",
++    "SMAD4"
++  ],
++  "gene_universe": [
++    "KRAS",
++    "EGFR",
++    "ALK",
++    "BRAF",
++    "NRAS",
++    "TP53",
++    "PIK3CA",
++    "ERBB2",
++    "APC",
++    "SMAD4",
++    "CDKN2A",
++    "BRCA1",
++    "BRCA2",
++    "VHL",
++    "PBRM1",
++    "KIT",
++    "AR",
++    "SPOP",
++    "ESR1",
++    "STK11",
++    "KEAP1",
++    "ARID1A",
++    "PTEN",
++    "MLH1"
++  ],
++  "text_fields": [
++    "clinical_notes",
++    "pathology_report",
++    "pet_ct_report"
++  ],
++  "text_encoder": {
++    "type": "hashing",
++    "dim": 4096
++  },
++  "stage1": {
++    "temperature": 1.1,
++    "conformal_qhat": 0.9098,
++    "target_coverage": 0.9
++  },
++  "stage2": {
++    "temperature": 1.0,
++    "conformal_qhat": 0.7358,
++    "target_coverage": 0.9
++  },
++  "change_predictor": {
++    "threshold": 0.5
++  },
++  "metrics": {
++    "data": "6000 synthetic cases (2000 fit / 2000 calibrate / 2000 test)",
++    "stage1": {
++      "top1_accuracy": 0.656,
++      "coverage": 0.892,
++      "mean_set_size": 2.2
++    },
++    "stage2": {
++      "top1_accuracy": 0.865,
++      "coverage": 0.902,
++      "mean_set_size": 1.11
++    },
++    "change_predictor": {
++      "auc": 0.972,
++      "base_rate": 0.653
++    }
++  }
++}
+\ No newline at end of file
+diff --git a/cup-service/artifacts/demo/stage1.npz b/cup-service/artifacts/demo/stage1.npz
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5c4c56f1174af4871cfc49abade2d79ce5c30ba
+GIT binary patch
+literal 9161
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/cup-service/artifacts/demo/stage2.npz b/cup-service/artifacts/demo/stage2.npz
+new file mode 100644
+index 0000000000000000000000000000000000000000..4214c6ca927097a5b9001e5df89204f6c078e027
+GIT binary patch
+literal 1139
+zcmWIWW@gc4U|`??VnqhatxEg;Ljf;?2t#^mUTS<%Vo9oAUO^=zg8)MV8&Dk(_%cH1
+z*>A*ONei4j5pXPE?Yv1*b7Gd{EnSc|Ic?#(#S7+5iw_B!GDCcR{FF&tLgn6PH2qk+
+z#M4#8mN5O4a#OS75}RekwUz4$lU}mHj-36@>%Nvg=&Ssee!k&=tj6DCb=Q0ZZe+&m
+zZaVij@u~=q)S~|eew9upNB&F=sN<gbMablH*`dG9S$2ow*bFKh4%qIv%X_h&QOeJM
+z!LK~0!;d%CN=eu>w=3(+Nqn}r?Y7vCx^=I+xpQ{*9lm<-5A);0e_H(xpK-q09?*Z^
+z-uuF#*Q$QMFMM6tZokSpPe``!#kYfp1Y>2y<TjLaW!)3AkhhH~Xk}jYL(Js=I_K{B
+zb1l9I&W}_4SKFxOmsNLAbls8N%(iodz0`kvw%lc3aC7_QluD<EJ@;e13x2gnJ-t5L
+zVFI`Lq08JY_t^c-H+<=hlS@3m{I$WI-c|2Z-0Tj>=|y+&*)s&7#D#j@;#^o<@Brf?
+zw>T3eDh@zmfFT}AlN}XeR^WILVOW<nvGg7P>Zmt~U-))jyWVL1&GBdO0$@nnIoYB)
+zF4kp1J<M_ZK*yEjCdKFEr{|_7=E0H*%zZUfbD!SE3u||qrx{!B+5YG2dC&K=Z6`Nf
+z(|>oh{>{#r*TeSC`g3vLpB>H<=U++xJ-u4jF3<j>oS*ZR&6W&kjyK_)_Y3BDP%4Ky
+zzBmQl>E6_Hda^-9j=vr+&?Ssax(ui}4wRWd8H*Qc9f)cGXE2ofhprWrKtPdy0El^j
+z7zP>`dw`melMA{|Q0#%C<p2=#!?XeE21ZRL23T;w;u2jmDD*%9a{!1@UHlB884{KO
+U-mE}xF)*+I;aebGzzpI60M9g*qW}N^
+
+literal 0
+HcmV?d00001
+
+diff --git a/cup-service/requirements-bert.txt b/cup-service/requirements-bert.txt
+new file mode 100644
+index 0000000..7c17cc0
+--- /dev/null
++++ b/cup-service/requirements-bert.txt
+@@ -0,0 +1,4 @@
++# Only needed when the artifact uses text_encoder.type = "clinicalbert"
++-r requirements.txt
++torch>=2.3
++transformers>=4.44
+diff --git a/cup-service/requirements.txt b/cup-service/requirements.txt
+new file mode 100644
+index 0000000..cb011e7
+--- /dev/null
++++ b/cup-service/requirements.txt
+@@ -0,0 +1,7 @@
++fastapi==0.115.*
++uvicorn[standard]>=0.30
++numpy>=2.0
++pydantic>=2.7
++# tests
++pytest>=8
++httpx>=0.27
+diff --git a/cup-service/scripts/make_demo_artifact.py b/cup-service/scripts/make_demo_artifact.py
+new file mode 100644
+index 0000000..b0d6863
+--- /dev/null
++++ b/cup-service/scripts/make_demo_artifact.py
+@@ -0,0 +1,274 @@
++"""Build a DEMO artifact so the service and UI can run before the trained Colab model is exported.
++
++It is NOT the trained pipeline. It is a naive-Bayes model built from rough textbook marker and
++mutation frequencies, then calibrated (temperature + split conformal, per stage) and given a
++change predictor on synthetic cases drawn from the same tables. Every response it produces is
++flagged demo=true and the UI says so.
++
++    python scripts/make_demo_artifact.py [out_dir]
++"""
++from __future__ import annotations
++
++import json
++import math
++import sys
++from pathlib import Path
++
++import numpy as np
++
++ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(ROOT))
++
++from app import artifact as artifact_mod  # noqa: E402
++from app import encoders  # noqa: E402
++from app.encoders import bucket  # noqa: E402
++from app.model import Predictor, conformal_set, softmax  # noqa: E402
++from app.schemas import GeneCall, NgsInput, Stage1Request  # noqa: E402
++
++SITES = ["Lung", "Breast", "Colorectal", "Pancreatobiliary", "Ovary", "Prostate", "Kidney", "Melanoma"]
++PRIOR = np.array([.26, .10, .13, .20, .08, .07, .07, .09])
++TEXT_FIELDS = ["clinical_notes", "pathology_report", "pet_ct_report"]
++DIM = 4096
++TARGET = 0.90
++
++#            Lung Brst  CRC  Panc  Ovry Prst  Kidn Mela
++IHC = {
++    "CK7":         [.90, .88, .10, .75, .90, .10, .20, .03],
++    "CK20":        [.08, .05, .85, .40, .10, .08, .05, .03],
++    "TTF1":        [.75, .03, .03, .03, .03, .03, .03, .02],
++    "NAPSIN_A":    [.70, .03, .03, .04, .08, .02, .30, .02],
++    "CDX2":        [.05, .03, .90, .30, .08, .03, .03, .02],
++    "SATB2":       [.04, .03, .85, .10, .05, .04, .03, .03],
++    "GATA3":       [.05, .90, .05, .10, .08, .05, .05, .03],
++    "ER":          [.06, .80, .05, .05, .65, .05, .05, .03],
++    "PR":          [.04, .60, .04, .04, .35, .04, .04, .03],
++    "MAMMAGLOBIN": [.05, .60, .04, .05, .10, .03, .03, .03],
++    "PAX8":        [.04, .04, .04, .08, .90, .04, .85, .03],
++    "WT1":         [.04, .04, .04, .04, .80, .04, .08, .10],
++    "PSA":         [.02, .03, .02, .02, .02, .92, .02, .02],
++    "NKX3_1":      [.02, .05, .02, .02, .02, .95, .02, .02],
++    "SOX10":       [.03, .06, .03, .03, .03, .03, .03, .95],
++    "MELAN_A":     [.02, .02, .02, .02, .03, .02, .05, .85],
++    "SMAD4":       [.97, .97, .85, .45, .97, .97, .97, .97],  # positive = retained; loss suggests pancreas
++}
++KEYWORDS = {
++    "adenocarcinoma":              [.80, .60, .90, .90, .40, .85, .20, .02],
++    "smoker":                      [.60, .15, .20, .25, .10, .20, .30, .15],
++    "mediastinal lymphadenopathy": [.50, .15, .05, .05, .05, .05, .10, .10],
++    "pleural effusion":            [.35, .20, .05, .05, .15, .02, .05, .05],
++    "axillary":                    [.05, .60, .02, .02, .02, .02, .02, .10],
++    "liver metastases":            [.30, .25, .60, .60, .15, .05, .20, .30],
++    "peritoneal":                  [.05, .10, .30, .35, .70, .02, .03, .05],
++    "ascites":                     [.05, .05, .20, .30, .65, .02, .02, .03],
++    "osteoblastic":                [.05, .15, .02, .02, .01, .80, .02, .02],
++    "bone":                        [.35, .40, .08, .08, .05, .85, .30, .15],
++    "cea":                         [.20, .15, .70, .40, .15, .05, .05, .05],
++    "ca-125":                      [.10, .15, .15, .20, .85, .05, .05, .05],
++    "ca19-9":                      [.10, .05, .30, .75, .15, .02, .02, .02],
++    "jaundice":                    [.02, .02, .05, .45, .02, .02, .02, .02],
++    "weight loss":                 [.40, .20, .40, .60, .30, .30, .40, .20],
++    "hematuria":                   [.02, .02, .02, .02, .02, .10, .55, .02],
++    "clear cell":                  [.03, .02, .02, .02, .15, .02, .80, .02],
++    "serous":                      [.02, .02, .02, .02, .75, .02, .02, .02],
++    "mucinous":                    [.05, .08, .45, .30, .25, .02, .02, .02],
++    "pigment":                     [.01, .01, .01, .01, .01, .01, .01, .50],
++    "spindle":                     [.05, .05, .02, .02, .02, .02, .15, .40],
++    "brain":                       [.25, .15, .03, .03, .02, .02, .08, .35],
++    "adrenal":                     [.30, .05, .05, .05, .03, .02, .20, .15],
++    "lytic":                       [.15, .15, .05, .05, .02, .05, .50, .10],
++    "psa":                         [.02, .02, .02, .02, .02, .85, .02, .02],
++    "subcutaneous nodules":        [.05, .05, .02, .02, .02, .02, .05, .45],
++}
++GENES = {
++    "KRAS":   [.30, .03, .45, .90, .10, .02, .02, .02],
++    "EGFR":   [.15, .02, .02, .02, .02, .02, .02, .02],
++    "ALK":    [.05, .01, .01, .01, .01, .01, .01, .01],
++    "BRAF":   [.04, .02, .10, .03, .05, .02, .02, .50],
++    "NRAS":   [.02, .02, .05, .02, .02, .02, .02, .25],
++    "TP53":   [.65, .40, .60, .70, .90, .30, .05, .15],
++    "PIK3CA": [.08, .40, .18, .05, .10, .05, .03, .03],
++    "ERBB2":  [.03, .15, .05, .05, .03, .02, .02, .02],
++    "APC":    [.04, .03, .80, .05, .03, .03, .02, .04],
++    "SMAD4":  [.04, .02, .15, .40, .02, .02, .02, .02],
++    "CDKN2A": [.25, .05, .03, .60, .05, .03, .10, .45],
++    "BRCA1":  [.02, .08, .02, .03, .15, .03, .02, .02],
++    "BRCA2":  [.03, .08, .03, .06, .08, .10, .02, .03],
++    "VHL":    [.01, .01, .01, .01, .01, .01, .75, .01],
++    "PBRM1":  [.02, .02, .02, .02, .02, .02, .40, .02],
++    "KIT":    [.02, .01, .01, .01, .01, .01, .01, .05],
++    "AR":     [.02, .03, .02, .02, .02, .15, .02, .02],
++    "SPOP":   [.01, .02, .01, .01, .01, .10, .01, .01],
++    "ESR1":   [.01, .10, .01, .01, .03, .01, .01, .01],
++    "STK11":  [.15, .02, .02, .04, .02, .02, .02, .02],
++    "KEAP1":  [.15, .02, .02, .02, .02, .02, .02, .02],
++    "ARID1A": [.07, .06, .12, .08, .25, .03, .05, .05],
++    "PTEN":   [.05, .06, .04, .02, .05, .20, .03, .10],
++    "MLH1":   [.01, .01, .08, .01, .03, .01, .01, .01],
++}
++MSI = np.array([.01, .01, .12, .02, .04, .02, .01, .01])
++TMB_LOGMEAN = np.log1p([9, 3, 5, 2, 2.3, 1.7, 1.7, 15])
++TMB_LOGSD = np.full(8, 0.6)
++FILLER = ("patient presented with metastatic carcinoma of unknown primary biopsy shows poorly "
++          "differentiated tumour cells history reviewed scan performed").split()
++
++
++def stage1_weights() -> tuple[np.ndarray, np.ndarray]:
++    n_text = len(TEXT_FIELDS) * (DIM + 1)
++    W = np.zeros((8, n_text + 2 * len(IHC)))
++    for k, p in KEYWORDS.items():
++        p = np.array(p)
++        w = np.log(p / p.mean())
++        for j in range(len(TEXT_FIELDS)):
++            W[:, j * (DIM + 1) + bucket(k, DIM)] += w
++    for i, p in enumerate(IHC.values()):
++        p = np.array(p)
++        col = n_text + 2 * i
++        W[:, col] = 0.5 * (np.log(p) - np.log(1 - p))          # value feature (+1 / -1 / 0)
++        W[:, col + 1] = 0.5 * (np.log(p) + np.log(1 - p))      # tested indicator
++    return W, np.log(PRIOR)
++
++
++def write(out: Path, W, b, cal1, cal2, change_w, change_b, threshold, metrics) -> None:
++    out.mkdir(parents=True, exist_ok=True)
++    np.savez_compressed(out / "stage1.npz", W=W, b=b)
++    np.savez_compressed(out / "stage2.npz", gene_rate=np.array(list(GENES.values())), msi_rate=MSI,
++             tmb_logmean=TMB_LOGMEAN, tmb_logsd=TMB_LOGSD)
++    np.savez_compressed(out / "change.npz", w=change_w, b=np.array(change_b))
++    manifest = {
++        "format": artifact_mod.FORMAT,
++        "version": "demo-2026.12",
++        "demo": True,
++        "note": "Synthetic demo model. Replace with the artifact exported from CUP_multimodal_pipeline.",
++        "sites": SITES,
++        "ihc_markers": list(IHC),
++        "gene_universe": list(GENES),
++        "text_fields": TEXT_FIELDS,
++        "text_encoder": {"type": "hashing", "dim": DIM},
++        "stage1": {"temperature": cal1[0], "conformal_qhat": cal1[1], "target_coverage": TARGET},
++        "stage2": {"temperature": cal2[0], "conformal_qhat": cal2[1], "target_coverage": TARGET},
++        "change_predictor": {"threshold": threshold},
++        "metrics": metrics,
++    }
++    (out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
++
++
++def simulate(rng, n):
++    cases = []
++    for _ in range(n):
++        y = rng.choice(8, p=PRIOR)
++        present = [f for f in TEXT_FIELDS if rng.random() < 0.75] or ["pathology_report"]
++        texts = {f: list(rng.choice(FILLER, 6)) for f in present}
++        if present:
++            for k, p in KEYWORDS.items():
++                if rng.random() < 0.45 * p[y]:
++                    texts[present[rng.integers(len(present))]].append(k)
++        ihc = {}
++        n_tested = rng.choice([0, 2, 4, 8, 17], p=[.15, .25, .3, .2, .1])
++        for m in rng.choice(list(IHC), n_tested, replace=False):
++            pos = rng.random() < IHC[m][y]
++            if rng.random() < 0.08:  # staining / reading error
++                pos = not pos
++            ihc[m] = "positive" if pos else "negative"
++        req = Stage1Request(**{f: " ".join(t) for f, t in texts.items()}, ihc=ihc)
++        big = rng.random() < 0.5
++        genes = {}
++        for g, r in GENES.items():
++            tested = big or rng.random() < 0.6
++            genes[g] = GeneCall(tested=tested, status=("altered" if rng.random() < r[y] else "not_altered") if tested else None)
++        ngs = NgsInput(genes=genes, panel_size_mb=1.5 if big else 0.8,
++                       tmb=max(0.0, float(np.expm1(rng.normal(TMB_LOGMEAN[y], 0.6)))),
++                       msi="MSI-H" if rng.random() < MSI[y] else "MSS")
++        cases.append((y, req, ngs))
++    return cases
++
++
++def fit_temperature(logits: np.ndarray, y: np.ndarray) -> float:
++    best = (math.inf, 1.0)
++    for t in np.arange(0.5, 4.01, 0.05):
++        z = logits / t
++        z = z - z.max(1, keepdims=True)
++        nll = -(z[np.arange(len(y)), y] - np.log(np.exp(z).sum(1))).mean()
++        best = min(best, (nll, float(t)))
++    return round(best[1], 3)
++
++
++def conformal_qhat(p: np.ndarray, y: np.ndarray) -> float:
++    scores = 1 - p[np.arange(len(y)), y]
++    n = len(scores)
++    level = min(1.0, math.ceil((n + 1) * TARGET) / n)
++    return round(float(np.quantile(scores, level, method="higher")), 4)
++
++
++def fit_logistic(X, y, steps=4000, lr=0.5):
++    w, b = np.zeros(X.shape[1]), 0.0
++    for _ in range(steps):
++        p = 1 / (1 + np.exp(-(X @ w + b)))
++        g = p - y
++        w -= lr * (X.T @ g / len(y) + 1e-3 * w)
++        b -= lr * g.mean()
++    return w, b
++
++
++def auc(score, y):
++    order = np.argsort(score)
++    ranks = np.empty(len(score))
++    ranks[order] = np.arange(1, len(score) + 1)
++    pos = y == 1
++    return float((ranks[pos].sum() - pos.sum() * (pos.sum() + 1) / 2) / (pos.sum() * (~pos).sum()))
++
++
++def main(out: Path) -> None:
++    rng = np.random.default_rng(7)
++    W, b = stage1_weights()
++    # Provisional files so the real Predictor code computes the features we calibrate on.
++    write(out, W, b, (1.0, 1.0), (1.0, 1.0), np.zeros(6), 0.0, 0.5, {})
++    pred = Predictor(artifact_mod.load(out), encoders.build({"type": "hashing", "dim": DIM}))
++
++    cases = simulate(rng, 6000)
++    y = np.array([c[0] for c in cases])
++    raw = np.array([W @ pred.features(pred.prepare_stage1(c[1])) + b for c in cases])
++    fit, cal, test = slice(0, 2000), slice(2000, 4000), slice(4000, 6000)
++
++    t1 = fit_temperature(raw[fit], y[fit])
++    p1 = np.array([softmax(r / t1) for r in raw])
++    q1 = conformal_qhat(p1[cal], y[cal])
++
++    ll = np.array([pred.ngs_loglik(pred.prepare_ngs(c[2])[0], c[2]) for c in cases])
++    post = np.log(np.clip(p1, 1e-12, 1)) + ll
++    t2 = fit_temperature(post[fit], y[fit])
++    p2 = np.array([softmax(r / t2) for r in post])
++    q2 = conformal_qhat(p2[cal], y[cal])
++
++    sets1 = [conformal_set(p, q1, SITES) for p in p1]
++    sets2 = [conformal_set(p, q2, SITES) for p in p2]
++    changed = np.array([
++        int(np.argmax(a) != np.argmax(c) or len(s2) < len(s1)) for a, c, s1, s2 in zip(p1, p2, sets1, sets2)
++    ])
++    feats = np.array([
++        pred.change_features(p, s, pred.inputs_present(pred.prepare_stage1(c[1]), None))
++        for p, s, c in zip(p1, sets1, cases)
++    ])
++    cw, cb = fit_logistic(feats[fit], changed[fit])
++    chance = 1 / (1 + np.exp(-(feats @ cw + cb)))
++    threshold = 0.5
++
++    def coverage(sets, sl):
++        return float(np.mean([SITES[t] in s for t, s in zip(y[sl], sets[sl])]))
++
++    metrics = {
++        "data": "6000 synthetic cases (2000 fit / 2000 calibrate / 2000 test)",
++        "stage1": {"top1_accuracy": round(float((p1[test].argmax(1) == y[test]).mean()), 3),
++                   "coverage": round(coverage(sets1, test), 3),
++                   "mean_set_size": round(float(np.mean([len(s) for s in sets1[test]])), 2)},
++        "stage2": {"top1_accuracy": round(float((p2[test].argmax(1) == y[test]).mean()), 3),
++                   "coverage": round(coverage(sets2, test), 3),
++                   "mean_set_size": round(float(np.mean([len(s) for s in sets2[test]])), 2)},
++        "change_predictor": {"auc": round(auc(chance[test], changed[test]), 3),
++                             "base_rate": round(float(changed[test].mean()), 3)},
++    }
++    write(out, W, b, (t1, q1), (t2, q2), cw, cb, threshold, metrics)
++    print(json.dumps({"T1": t1, "qhat1": q1, "T2": t2, "qhat2": q2, **metrics}, indent=2))
++
++
++if __name__ == "__main__":
++    main(Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "artifacts" / "demo")
+diff --git a/cup-service/tests/__init__.py b/cup-service/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/cup-service/tests/test_api.py b/cup-service/tests/test_api.py
+new file mode 100644
+index 0000000..1d196e3
+--- /dev/null
++++ b/cup-service/tests/test_api.py
+@@ -0,0 +1,163 @@
++import json
++import shutil
++from pathlib import Path
++
++import pytest
++from fastapi.testclient import TestClient
++
++ROOT = Path(__file__).resolve().parent.parent
++DEMO = ROOT / "artifacts" / "demo"
++
++LUNG = {
++    "patient_id": "1",
++    "clinical_notes": "58 year old smoker with weight loss and cough.",
++    "pathology_report": "Poorly differentiated adenocarcinoma in a cervical node.",
++    "pet_ct_report": "FDG avid mediastinal lymphadenopathy and adrenal lesion.",
++    "ihc": {"CK7": "positive", "CK20": "negative", "TTF1": "positive", "NAPSIN_A": "positive"},
++}
++VAGUE = {
++    "patient_id": "2",
++    "pathology_report": "Adenocarcinoma, poorly differentiated, in a liver biopsy.",
++    "ihc": {"CK7": "positive"},
++}
++
++
++def client(tmp_path, monkeypatch, artifact=DEMO):
++    monkeypatch.setenv("CUP_ARTIFACT_DIR", str(artifact))
++    monkeypatch.setenv("CUP_DB", str(tmp_path / "cup.db"))
++    from app.main import app
++    return TestClient(app)
++
++
++@pytest.fixture
++def api(tmp_path, monkeypatch):
++    with client(tmp_path, monkeypatch) as c:
++        yield c
++
++
++def test_health_and_model(api):
++    assert api.get("/health").json()["status"] == "ready"
++    m = api.get("/model").json()
++    assert len(m["sites"]) == 8 and len(m["ihc_markers"]) == 17 and m["demo"] is True
++
++
++def test_stage1_shape(api):
++    r = api.post("/predict/stage1", json=LUNG)
++    assert r.status_code == 201
++    case = r.json()
++    s1 = case["stage1"]
++    assert case["stage"] == 1 and s1["stage"] == 1
++    assert abs(sum(x["probability"] for x in s1["probabilities"]) - 1) < 1e-3
++    assert len(s1["top3"]) == 3 and s1["top3"][0]["site"] == "Lung"
++    assert s1["prediction_set"]["target_coverage"] == 0.9 and s1["prediction_set"]["sites"]
++    assert 0 <= s1["ngs_change_chance"] <= 1
++    assert s1["recommendation"]["code"] in {"ACT_NOW", "WAIT_FOR_NGS", "TUMOUR_BOARD"}
++    assert s1["inputs_present"]["ihc"] == {"tested": 4, "of": 17, "positive": ["CK7", "TTF1", "NAPSIN_A"]}
++    assert "NGS" in s1["inputs_missing"]
++    assert "_p" not in s1
++
++
++def test_vague_case_is_not_act_now(api):
++    s1 = api.post("/predict/stage1", json=VAGUE).json()["stage1"]
++    assert len(s1["prediction_set"]["sites"]) > 1
++    assert s1["recommendation"]["code"] in {"WAIT_FOR_NGS", "TUMOUR_BOARD"}
++    assert "Clinical notes" in s1["inputs_missing"] and "PET-CT report" in s1["inputs_missing"]
++
++
++def test_leakage_guard_masks_site_names(api):
++    body = {**VAGUE, "clinical_notes": "Known renal mass, likely kidney primary."}
++    s1 = api.post("/predict/stage1", json=body).json()["stage1"]
++    assert any("kidney" in w and "renal" in w and "candidate site" in w for w in s1["warnings"])
++    clean = api.post("/predict/stage1", json={**VAGUE, "clinical_notes": "Known [site] mass, likely [site] primary."}).json()
++    assert clean["stage1"]["probabilities"] == s1["probabilities"]
++
++
++def test_input_errors(api):
++    r = api.post("/predict/stage1", json={"pathology_report": "   "})
++    assert r.status_code == 422 and "pathology_report" in r.json()["errors"]
++    r = api.post("/predict/stage1", json={})
++    assert r.status_code == 422 and "inputs" in r.json()["errors"]
++    r = api.post("/predict/stage1", json={"ihc": {"CK99": "positive"}})
++    assert r.status_code == 422 and "CK99" in r.json()["errors"]["ihc"]
++    r = api.post("/predict/stage1", json={"ihc": {"CK7": "maybe"}})
++    assert r.status_code == 422
++
++
++def test_stage2_bayesian_update_and_untested_genes(api):
++    case = api.post("/predict/stage1", json=VAGUE).json()
++    ngs = {"genes": {"KRAS": {"tested": True, "status": "altered"},
++                     "SMAD4": {"tested": True, "status": "altered"},
++                     "CDKN2A": {"tested": True, "status": "altered"},
++                     "APC": {"tested": True, "status": "not_altered"},
++                     "VHL": {"tested": False}},
++           "panel_size_mb": 0.8, "tmb": 1.5, "msi": "MSS"}
++    r = api.post("/predict/stage2", json={"case_id": case["case_id"], "ngs": ngs})
++    assert r.status_code == 200, r.text
++    out = r.json()
++    s2 = out["stage2"]
++    assert out["stage"] == 2 and s2["stage"] == 2
++    assert s2["top3"][0]["site"] == "Pancreatobiliary"
++    assert s2["inputs_present"]["ngs"]["tested_genes"] == 4
++    c = s2["comparison"]
++    assert c["set_before"] == out["stage1"]["prediction_set"]["sites"]
++    assert len(c["set_after"]) <= len(c["set_before"])
++    assert s2["ngs_change_chance"] is None and s2["recommendation"]["code"] != "WAIT_FOR_NGS"
++    # Stage 1 stays as it was.
++    again = api.get(f"/cases/{case['case_id']}").json()
++    assert again["stage1"]["probabilities"] == case["stage1"]["probabilities"]
++
++
++def test_untested_gene_is_null_not_negative(api):
++    """Marking a gene untested must give the same answer as leaving it out entirely."""
++    case = api.post("/predict/stage1", json=VAGUE).json()["case_id"]
++    a = api.post("/predict/stage2", json={"case_id": case, "ngs": {
++        "genes": {"KRAS": {"tested": True, "status": "altered"}, "VHL": {"tested": False}}}}).json()
++    b = api.post("/predict/stage2", json={"case_id": case, "ngs": {
++        "genes": {"KRAS": {"tested": True, "status": "altered"}}}}).json()
++    c = api.post("/predict/stage2", json={"case_id": case, "ngs": {
++        "genes": {"KRAS": {"tested": True, "status": "altered"}, "VHL": {"tested": True, "status": "not_altered"}}}}).json()
++    assert a["stage2"]["probabilities"] == b["stage2"]["probabilities"]
++    assert a["stage2"]["probabilities"] != c["stage2"]["probabilities"]
++
++
++def test_stage2_errors(api):
++    case = api.post("/predict/stage1", json=VAGUE).json()["case_id"]
++    r = api.post("/predict/stage2", json={"case_id": case, "ngs": {"genes": {"FAKE1": {"tested": True, "status": "altered"}}}})
++    assert r.status_code == 422 and "FAKE1" in r.json()["errors"]["ngs.genes"]
++    r = api.post("/predict/stage2", json={"case_id": case, "ngs": {"genes": {"KRAS": {"tested": True}}}})
++    assert r.status_code == 422
++    r = api.post("/predict/stage2", json={"case_id": case, "ngs": {"genes": {}}})
++    assert r.status_code == 422
++    r = api.post("/predict/stage2", json={"case_id": "cup_nope", "ngs": {"tmb": 3}})
++    assert r.status_code == 404 and r.json()["code"] == "case_not_found"
++
++
++def test_cases_and_log(api):
++    a = api.post("/predict/stage1", json=LUNG).json()["case_id"]
++    api.post("/predict/stage2", json={"case_id": a, "ngs": {"tmb": 10, "msi": "MSS"}})
++    listed = api.get("/cases", params={"patient_id": "1"}).json()
++    assert [c["case_id"] for c in listed] == [a]
++    from app.main import state
++    assert state.store.log_count(a) == 2
++
++
++def test_missing_model_file(tmp_path, monkeypatch):
++    broken = tmp_path / "art"
++    shutil.copytree(DEMO, broken)
++    (broken / "stage2.npz").unlink()
++    with client(tmp_path, monkeypatch, broken) as c:
++        h = c.get("/health")
++        assert h.status_code == 503 and h.json()["code"] == "model_file_missing"
++        r = c.post("/predict/stage1", json=LUNG)
++        assert r.status_code == 503 and "stage2.npz" in r.json()["message"]
++
++
++def test_clinicalbert_failure_is_clear(tmp_path, monkeypatch):
++    art = tmp_path / "art"
++    shutil.copytree(DEMO, art)
++    m = json.loads((art / "manifest.json").read_text())
++    m["text_encoder"] = {"type": "clinicalbert", "model": "not-a-real/model", "dim": 4096}
++    (art / "manifest.json").write_text(json.dumps(m))
++    with client(tmp_path, monkeypatch, art) as c:
++        r = c.post("/predict/stage1", json=LUNG)
++        assert r.status_code == 503 and r.json()["code"] == "clinicalbert_unavailable"
 diff --git a/pom.xml b/pom.xml
 index 8c40395..da645da 100644
 --- a/pom.xml
@@ -41,27 +1831,34 @@ index 8c40395..da645da 100644
                  </configuration>
 diff --git a/src/main/java/com/Digi_Med/Hospital/Management/config/DevDataSeeder.java b/src/main/java/com/Digi_Med/Hospital/Management/config/DevDataSeeder.java
 new file mode 100644
-index 0000000..e373ae3
+index 0000000..a0931b4
 --- /dev/null
 +++ b/src/main/java/com/Digi_Med/Hospital/Management/config/DevDataSeeder.java
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,128 @@
 +package com.Digi_Med.Hospital.Management.config;
 +
 +import com.Digi_Med.Hospital.Management.dtos.AppointmentRequest;
 +import com.Digi_Med.Hospital.Management.dtos.DoctorRegistrationRequest;
 +import com.Digi_Med.Hospital.Management.dtos.PatientRegistrationRequest;
++import com.Digi_Med.Hospital.Management.dtos.PrescriptionRequest;
++import com.Digi_Med.Hospital.Management.dtos.TumourBoardRequest;
 +import com.Digi_Med.Hospital.Management.models.Role;
 +import com.Digi_Med.Hospital.Management.models.User;
 +import com.Digi_Med.Hospital.Management.repository.UserRepository;
 +import com.Digi_Med.Hospital.Management.services.AppointmentService;
 +import com.Digi_Med.Hospital.Management.services.DoctorService;
 +import com.Digi_Med.Hospital.Management.services.PatientService;
++import com.Digi_Med.Hospital.Management.services.PrescriptionService;
++import com.Digi_Med.Hospital.Management.services.TumourBoardService;
 +import org.springframework.boot.CommandLineRunner;
 +import org.springframework.context.annotation.Profile;
 +import org.springframework.security.crypto.password.PasswordEncoder;
 +import org.springframework.stereotype.Component;
 +
++import java.time.DayOfWeek;
 +import java.time.LocalDate;
++import java.time.temporal.TemporalAdjusters;
++import java.util.List;
 +import java.time.LocalTime;
 +
 +/** Demo data for the "dev" profile only. Never runs against the real database. */
@@ -74,9 +1871,14 @@ index 0000000..e373ae3
 +    private final DoctorService doctors;
 +    private final PatientService patients;
 +    private final AppointmentService appointments;
++    private final PrescriptionService prescriptions;
++    private final TumourBoardService board;
 +
 +    public DevDataSeeder(UserRepository users, PasswordEncoder encoder, DoctorService doctors,
-+                         PatientService patients, AppointmentService appointments) {
++                         PatientService patients, AppointmentService appointments,
++                         PrescriptionService prescriptions, TumourBoardService board) {
++        this.prescriptions = prescriptions;
++        this.board = board;
 +        this.users = users;
 +        this.encoder = encoder;
 +        this.doctors = doctors;
@@ -110,6 +1912,26 @@ index 0000000..e373ae3
 +        book(p3, d1, today, "11:30", "CUP work-up review");
 +        book(p4, d2, today.plusDays(1), "10:30", "Radiotherapy planning");
 +        book(p1, d2, today.plusDays(2), "12:00", "Second opinion");
++
++        PrescriptionRequest rx = new PrescriptionRequest();
++        rx.setPatientId(p4); rx.setDoctorId(d1);
++        rx.setSummary("Right level II neck node, 3 cm. Core biopsy: poorly differentiated adenocarcinoma. "
++                + "IHC CK7+, CK20-, TTF1 equivocal. PET-CT: no clear primary. NGS sent, report in about 3 weeks.");
++        rx.setDiagnosis("Metastatic adenocarcinoma, primary unknown");
++        PrescriptionRequest.MedicineLine m1 = new PrescriptionRequest.MedicineLine();
++        m1.setName("Paracetamol"); m1.setStrength("500 mg"); m1.setDose("1+1+1"); m1.setTiming("After food"); m1.setDays(7);
++        PrescriptionRequest.MedicineLine m2 = new PrescriptionRequest.MedicineLine();
++        m2.setName("Omeprazole"); m2.setStrength("20 mg"); m2.setDose("1+0+1"); m2.setTiming("Before food"); m2.setDays(14);
++        rx.setMedicines(List.of(m1, m2));
++        rx.setAdvice("Soft diet. Come back sooner if the swelling grows or you have trouble swallowing.");
++        rx.setFollowUpDate(today.plusDays(21));
++        prescriptions.create(rx);
++
++        TumourBoardRequest tb = new TumourBoardRequest();
++        tb.setPatientId(p3); tb.setPresenterId(d1);
++        tb.setMeetingDate(today.with(TemporalAdjusters.nextOrSame(DayOfWeek.WEDNESDAY)));
++        tb.setQuestion("Liver lesions with no primary on PET-CT. Treat as upper GI / pancreatobiliary, or wait for NGS?");
++        board.refer(tb);
 +    }
 +
 +    private long doctor(String f, String l, String spec, String dept, String lic, String email, String phone, String qual, String exp) {
@@ -225,6 +2047,104 @@ index e69de29..00212d7 100644
 +            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
 +            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.TIME) LocalTime time) {
 +        return ResponseEntity.ok(appointmentService.rescheduleAppointment(id, date, time));
++    }
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/controller/PrescriptionController.java b/src/main/java/com/Digi_Med/Hospital/Management/controller/PrescriptionController.java
+new file mode 100644
+index 0000000..02f2854
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/controller/PrescriptionController.java
+@@ -0,0 +1,43 @@
++package com.Digi_Med.Hospital.Management.controller;
++
++import com.Digi_Med.Hospital.Management.dtos.PrescriptionRequest;
++import com.Digi_Med.Hospital.Management.dtos.PrescriptionResponseDTO;
++import com.Digi_Med.Hospital.Management.services.PrescriptionService;
++import jakarta.validation.Valid;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.annotation.*;
++
++import java.util.List;
++
++/** Visit summaries and prescriptions. */
++@RestController
++@RequestMapping("/api/prescriptions")
++public class PrescriptionController {
++
++    private final PrescriptionService service;
++
++    public PrescriptionController(PrescriptionService service) {
++        this.service = service;
++    }
++
++    @PostMapping
++    public ResponseEntity<PrescriptionResponseDTO> create(@Valid @RequestBody PrescriptionRequest request) {
++        return new ResponseEntity<>(service.create(request), HttpStatus.CREATED);
++    }
++
++    @GetMapping("/{id}")
++    public PrescriptionResponseDTO get(@PathVariable Long id) {
++        return service.get(id);
++    }
++
++    @GetMapping("/patient/{patientId}")
++    public List<PrescriptionResponseDTO> byPatient(@PathVariable Long patientId) {
++        return service.forPatient(patientId);
++    }
++
++    @GetMapping("/appointment/{appointmentId}")
++    public List<PrescriptionResponseDTO> byAppointment(@PathVariable Long appointmentId) {
++        return service.forAppointment(appointmentId);
++    }
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/controller/TumourBoardController.java b/src/main/java/com/Digi_Med/Hospital/Management/controller/TumourBoardController.java
+new file mode 100644
+index 0000000..0f37aba
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/controller/TumourBoardController.java
+@@ -0,0 +1,43 @@
++package com.Digi_Med.Hospital.Management.controller;
++
++import com.Digi_Med.Hospital.Management.dtos.TumourBoardDecision;
++import com.Digi_Med.Hospital.Management.dtos.TumourBoardRequest;
++import com.Digi_Med.Hospital.Management.dtos.TumourBoardResponseDTO;
++import com.Digi_Med.Hospital.Management.services.TumourBoardService;
++import jakarta.validation.Valid;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.annotation.*;
++
++import java.util.List;
++
++@RestController
++@RequestMapping("/api/tumour-board")
++public class TumourBoardController {
++
++    private final TumourBoardService service;
++
++    public TumourBoardController(TumourBoardService service) {
++        this.service = service;
++    }
++
++    @PostMapping
++    public ResponseEntity<TumourBoardResponseDTO> refer(@Valid @RequestBody TumourBoardRequest request) {
++        return new ResponseEntity<>(service.refer(request), HttpStatus.CREATED);
++    }
++
++    @GetMapping
++    public List<TumourBoardResponseDTO> all() {
++        return service.all();
++    }
++
++    @GetMapping("/patient/{patientId}")
++    public List<TumourBoardResponseDTO> byPatient(@PathVariable Long patientId) {
++        return service.forPatient(patientId);
++    }
++
++    @PutMapping("/{id}/decision")
++    public TumourBoardResponseDTO decide(@PathVariable Long id, @Valid @RequestBody TumourBoardDecision decision) {
++        return service.decide(id, decision);
 +    }
 +}
 diff --git a/src/main/java/com/Digi_Med/Hospital/Management/dtos/AppointmentRequest.java b/src/main/java/com/Digi_Med/Hospital/Management/dtos/AppointmentRequest.java
@@ -405,6 +2325,191 @@ index 2de294c..ee1f0f0 100644
 +    public void setCurrentMedications(String currentMedications) { this.currentMedications = currentMedications; }
 +
 +}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/dtos/PrescriptionRequest.java b/src/main/java/com/Digi_Med/Hospital/Management/dtos/PrescriptionRequest.java
+new file mode 100644
+index 0000000..25fc52e
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/dtos/PrescriptionRequest.java
+@@ -0,0 +1,59 @@
++package com.Digi_Med.Hospital.Management.dtos;
++
++import jakarta.validation.Valid;
++import jakarta.validation.constraints.*;
++import lombok.Data;
++
++import java.time.LocalDate;
++import java.util.ArrayList;
++import java.util.List;
++
++@Data
++public class PrescriptionRequest {
++    @NotNull(message = "Choose the patient")
++    private Long patientId;
++
++    @NotNull(message = "Choose the doctor")
++    private Long doctorId;
++
++    /** Optional: the visit this note belongs to. */
++    private Long appointmentId;
++
++    /** Mark the linked visit as seen when the note is saved. */
++    private boolean completeVisit = true;
++
++    @Size(max = 4000, message = "Keep the summary under 4000 characters")
++    private String summary;
++
++    @Size(max = 1000, message = "Keep the diagnosis under 1000 characters")
++    private String diagnosis;
++
++    @Valid
++    @Size(max = 25, message = "No more than 25 medicines on one prescription")
++    private List<MedicineLine> medicines = new ArrayList<>();
++
++    @Size(max = 1000, message = "Keep the advice under 1000 characters")
++    private String advice;
++
++    @FutureOrPresent(message = "Follow-up can't be in the past")
++    private LocalDate followUpDate;
++
++    @Data
++    public static class MedicineLine {
++        @NotBlank(message = "Medicine name is required")
++        @Size(max = 120)
++        private String name;
++        @Size(max = 40)
++        private String strength;
++        /** Bangladesh style morning+noon+night, e.g. 1+0+1. */
++        @Pattern(regexp = "^$|^[0-9½]+(\\+[0-9½]+){1,3}$", message = "Use a pattern like 1+0+1")
++        private String dose;
++        @Size(max = 40)
++        private String timing;
++        @Min(value = 1, message = "At least 1 day")
++        @Max(value = 365, message = "At most 365 days")
++        private Integer days;
++        @Size(max = 160)
++        private String note;
++    }
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/dtos/PrescriptionResponseDTO.java b/src/main/java/com/Digi_Med/Hospital/Management/dtos/PrescriptionResponseDTO.java
+new file mode 100644
+index 0000000..00dc640
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/dtos/PrescriptionResponseDTO.java
+@@ -0,0 +1,25 @@
++package com.Digi_Med.Hospital.Management.dtos;
++
++import lombok.Data;
++
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++import java.util.List;
++
++@Data
++public class PrescriptionResponseDTO {
++    private Long id;
++    private String prescriptionNumber;
++    private Long patientId;
++    private String patientName;
++    private Long doctorId;
++    private String doctorName;
++    private String doctorSpecialization;
++    private Long appointmentId;
++    private String summary;
++    private String diagnosis;
++    private List<PrescriptionRequest.MedicineLine> medicines;
++    private String advice;
++    private LocalDate followUpDate;
++    private LocalDateTime createdAt;
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/dtos/TumourBoardDecision.java b/src/main/java/com/Digi_Med/Hospital/Management/dtos/TumourBoardDecision.java
+new file mode 100644
+index 0000000..f5d0d3e
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/dtos/TumourBoardDecision.java
+@@ -0,0 +1,17 @@
++package com.Digi_Med.Hospital.Management.dtos;
++
++import jakarta.validation.constraints.*;
++import lombok.Data;
++
++@Data
++public class TumourBoardDecision {
++    @NotBlank(message = "Choose discussed or deferred")
++    @Pattern(regexp = "DISCUSSED|DEFERRED", message = "Status must be DISCUSSED or DEFERRED")
++    private String status;
++
++    @Size(max = 2000)
++    private String decision;
++
++    @Size(max = 500)
++    private String attendees;
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/dtos/TumourBoardRequest.java b/src/main/java/com/Digi_Med/Hospital/Management/dtos/TumourBoardRequest.java
+new file mode 100644
+index 0000000..fb28915
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/dtos/TumourBoardRequest.java
+@@ -0,0 +1,29 @@
++package com.Digi_Med.Hospital.Management.dtos;
++
++import jakarta.validation.constraints.*;
++import lombok.Data;
++
++import java.time.LocalDate;
++
++@Data
++public class TumourBoardRequest {
++    @NotNull(message = "Choose the patient")
++    private Long patientId;
++
++    @NotNull(message = "Choose who is presenting")
++    private Long presenterId;
++
++    @NotNull(message = "Pick a meeting date")
++    @FutureOrPresent(message = "Meeting date can't be in the past")
++    private LocalDate meetingDate;
++
++    @NotBlank(message = "Say what the board should decide")
++    @Size(max = 1000)
++    private String question;
++
++    @Size(max = 64)
++    private String cupCaseId;
++
++    @Size(max = 2000)
++    private String cupSnapshot;
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/dtos/TumourBoardResponseDTO.java b/src/main/java/com/Digi_Med/Hospital/Management/dtos/TumourBoardResponseDTO.java
+new file mode 100644
+index 0000000..c95cc6e
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/dtos/TumourBoardResponseDTO.java
+@@ -0,0 +1,25 @@
++package com.Digi_Med.Hospital.Management.dtos;
++
++import lombok.Data;
++
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++
++@Data
++public class TumourBoardResponseDTO {
++    private Long id;
++    private Long patientId;
++    private String patientName;
++    private String patientRegistrationNumber;
++    private Long presenterId;
++    private String presenterName;
++    private LocalDate meetingDate;
++    private String question;
++    private String cupCaseId;
++    private String cupSnapshot;
++    private String status;
++    private String decision;
++    private String attendees;
++    private LocalDateTime createdAt;
++    private LocalDateTime discussedAt;
++}
 diff --git a/src/main/java/com/Digi_Med/Hospital/Management/exception/GlobalExceptionHandler.java b/src/main/java/com/Digi_Med/Hospital/Management/exception/GlobalExceptionHandler.java
 new file mode 100644
 index 0000000..8990acc
@@ -464,6 +2569,108 @@ index 0000000..8990acc
 +        return b;
 +    }
 +}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/models/Prescription.java b/src/main/java/com/Digi_Med/Hospital/Management/models/Prescription.java
+index 0d4e0b5..d1bdb72 100644
+--- a/src/main/java/com/Digi_Med/Hospital/Management/models/Prescription.java
++++ b/src/main/java/com/Digi_Med/Hospital/Management/models/Prescription.java
+@@ -4,8 +4,10 @@ import jakarta.persistence.*;
+ import lombok.Data;
+ import lombok.NoArgsConstructor;
+ import lombok.AllArgsConstructor;
++import java.time.LocalDate;
+ import java.time.LocalDateTime;
+ 
++/** A visit note: the doctor's summary plus the prescription handed to the patient. */
+ @Entity
+ @Table(name = "prescriptions")
+ @Data
+@@ -29,15 +31,22 @@ public class Prescription {
+     @JoinColumn(name = "doctor_id")
+     private Doctor doctor;
+ 
++    /** Free-text visit summary (history, findings, plan). */
++    @Column(length = 4000)
++    private String summary;
++
+     @Column(length = 1000)
+     private String diagnosis;
+ 
+-    @Column(length = 2000)
++    /** JSON array of medicine lines: name, strength, dose (e.g. 1+0+1), timing, days, note. */
++    @Column(length = 4000)
+     private String medicines;
+ 
+     @Column(length = 1000)
+     private String advice;
+ 
++    private LocalDate followUpDate;
++
+     private String prescriptionNumber;
+     private LocalDateTime createdAt;
+ 
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/models/TumourBoardCase.java b/src/main/java/com/Digi_Med/Hospital/Management/models/TumourBoardCase.java
+new file mode 100644
+index 0000000..165f32f
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/models/TumourBoardCase.java
+@@ -0,0 +1,57 @@
++package com.Digi_Med.Hospital.Management.models;
++
++import jakarta.persistence.*;
++import lombok.Data;
++import lombok.NoArgsConstructor;
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++
++/** A patient put on the multidisciplinary tumour board agenda, and what the board decided. */
++@Entity
++@Table(name = "tumour_board_cases")
++@Data
++@NoArgsConstructor
++public class TumourBoardCase {
++
++    @Id
++    @GeneratedValue(strategy = GenerationType.IDENTITY)
++    private Long id;
++
++    @ManyToOne(optional = false)
++    @JoinColumn(name = "patient_id")
++    private Patient patient;
++
++    @ManyToOne(optional = false)
++    @JoinColumn(name = "presenter_id")
++    private Doctor presenter;
++
++    private LocalDate meetingDate;
++
++    /** What the presenting doctor wants the board to decide. */
++    @Column(length = 1000)
++    private String question;
++
++    /** Link to the CUP service case, if the referral came from a model result. */
++    private String cupCaseId;
++
++    /** Short snapshot of the model result at referral time (top site, plausible set, advice). */
++    @Column(length = 2000)
++    private String cupSnapshot;
++
++    private String status; // QUEUED or DISCUSSED (a deferred case is re-queued a week later)
++
++    @Column(length = 2000)
++    private String decision;
++
++    @Column(length = 500)
++    private String attendees;
++
++    private LocalDateTime createdAt;
++    private LocalDateTime discussedAt;
++
++    @PrePersist
++    protected void onCreate() {
++        createdAt = LocalDateTime.now();
++        if (status == null) status = "QUEUED";
++    }
++}
 diff --git a/src/main/java/com/Digi_Med/Hospital/Management/repository/AppointmentRepository.java b/src/main/java/com/Digi_Med/Hospital/Management/repository/AppointmentRepository.java
 index e69de29..a2230df 100644
 --- a/src/main/java/com/Digi_Med/Hospital/Management/repository/AppointmentRepository.java
@@ -489,6 +2696,46 @@ index e69de29..a2230df 100644
 +    List<Appointment> findByAppointmentDate(LocalDate date);
 +    boolean existsByDoctorAndAppointmentDateAndAppointmentTimeAndStatusNot(
 +            Doctor doctor, LocalDate date, LocalTime time, String status);
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/repository/PrescriptionRepository.java b/src/main/java/com/Digi_Med/Hospital/Management/repository/PrescriptionRepository.java
+new file mode 100644
+index 0000000..63d2995
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/repository/PrescriptionRepository.java
+@@ -0,0 +1,14 @@
++package com.Digi_Med.Hospital.Management.repository;
++
++import com.Digi_Med.Hospital.Management.models.Prescription;
++import org.springframework.data.jpa.repository.JpaRepository;
++import org.springframework.stereotype.Repository;
++
++import java.util.List;
++
++@Repository
++public interface PrescriptionRepository extends JpaRepository<Prescription, Long> {
++    List<Prescription> findByPatientIdOrderByCreatedAtDesc(Long patientId);
++    List<Prescription> findByAppointmentIdOrderByCreatedAtDesc(Long appointmentId);
++    List<Prescription> findByDoctorIdOrderByCreatedAtDesc(Long doctorId);
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/repository/TumourBoardRepository.java b/src/main/java/com/Digi_Med/Hospital/Management/repository/TumourBoardRepository.java
+new file mode 100644
+index 0000000..7011c93
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/repository/TumourBoardRepository.java
+@@ -0,0 +1,14 @@
++package com.Digi_Med.Hospital.Management.repository;
++
++import com.Digi_Med.Hospital.Management.models.TumourBoardCase;
++import org.springframework.data.jpa.repository.JpaRepository;
++import org.springframework.stereotype.Repository;
++
++import java.util.List;
++
++@Repository
++public interface TumourBoardRepository extends JpaRepository<TumourBoardCase, Long> {
++    List<TumourBoardCase> findAllByOrderByMeetingDateAscCreatedAtAsc();
++    List<TumourBoardCase> findByPatientIdOrderByMeetingDateDesc(Long patientId);
++    boolean existsByPatientIdAndStatus(Long patientId, String status);
 +}
 diff --git a/src/main/java/com/Digi_Med/Hospital/Management/serviceImpl/AppointmentServicelmpl.java b/src/main/java/com/Digi_Med/Hospital/Management/serviceImpl/AppointmentServiceImpl.java
 similarity index 76%
@@ -670,6 +2917,229 @@ index 0000000..f103305
 +    AppointmentResponseDTO rescheduleAppointment(Long id, LocalDate newDate, LocalTime newTime);
 +    AppointmentResponseDTO completeAppointment(Long id);
 +    List<AppointmentResponseDTO> getAllAppointments();
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/services/PrescriptionService.java b/src/main/java/com/Digi_Med/Hospital/Management/services/PrescriptionService.java
+new file mode 100644
+index 0000000..0f7dbcd
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/services/PrescriptionService.java
+@@ -0,0 +1,118 @@
++package com.Digi_Med.Hospital.Management.services;
++
++import com.Digi_Med.Hospital.Management.dtos.PrescriptionRequest;
++import com.Digi_Med.Hospital.Management.dtos.PrescriptionResponseDTO;
++import com.Digi_Med.Hospital.Management.models.Appointment;
++import com.Digi_Med.Hospital.Management.models.Doctor;
++import com.Digi_Med.Hospital.Management.models.Patient;
++import com.Digi_Med.Hospital.Management.models.Prescription;
++import com.Digi_Med.Hospital.Management.repository.AppointmentRepository;
++import com.Digi_Med.Hospital.Management.repository.DoctorRepository;
++import com.Digi_Med.Hospital.Management.repository.PatientRepository;
++import com.Digi_Med.Hospital.Management.repository.PrescriptionRepository;
++import com.fasterxml.jackson.core.JsonProcessingException;
++import com.fasterxml.jackson.core.type.TypeReference;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import org.springframework.stereotype.Service;
++import org.springframework.transaction.annotation.Transactional;
++
++import java.util.List;
++import java.util.NoSuchElementException;
++
++@Service
++public class PrescriptionService {
++
++    private final PrescriptionRepository prescriptions;
++    private final PatientRepository patients;
++    private final DoctorRepository doctors;
++    private final AppointmentRepository appointments;
++    private final ObjectMapper json;
++
++    public PrescriptionService(PrescriptionRepository prescriptions, PatientRepository patients,
++                               DoctorRepository doctors, AppointmentRepository appointments, ObjectMapper json) {
++        this.prescriptions = prescriptions;
++        this.patients = patients;
++        this.doctors = doctors;
++        this.appointments = appointments;
++        this.json = json;
++    }
++
++    @Transactional
++    public PrescriptionResponseDTO create(PrescriptionRequest r) {
++        boolean hasContent = notBlank(r.getSummary()) || notBlank(r.getDiagnosis())
++                || (r.getMedicines() != null && !r.getMedicines().isEmpty()) || notBlank(r.getAdvice());
++        if (!hasContent) {
++            throw new IllegalArgumentException("Write a summary, a diagnosis, advice or at least one medicine.");
++        }
++        Patient patient = patients.findById(r.getPatientId())
++                .orElseThrow(() -> new NoSuchElementException("Patient not found with id: " + r.getPatientId()));
++        Doctor doctor = doctors.findById(r.getDoctorId())
++                .orElseThrow(() -> new NoSuchElementException("Doctor not found with id: " + r.getDoctorId()));
++
++        Prescription p = new Prescription();
++        p.setPatient(patient);
++        p.setDoctor(doctor);
++        if (r.getAppointmentId() != null) {
++            Appointment a = appointments.findById(r.getAppointmentId())
++                    .orElseThrow(() -> new NoSuchElementException("Appointment not found with id: " + r.getAppointmentId()));
++            if (!a.getPatient().getId().equals(patient.getId())) {
++                throw new IllegalArgumentException("That visit belongs to a different patient.");
++            }
++            p.setAppointment(a);
++            if (r.isCompleteVisit() && ("SCHEDULED".equals(a.getStatus()) || "RESCHEDULED".equals(a.getStatus()))) {
++                a.setStatus("COMPLETED");
++                appointments.save(a);
++            }
++        }
++        p.setSummary(trim(r.getSummary()));
++        p.setDiagnosis(trim(r.getDiagnosis()));
++        p.setAdvice(trim(r.getAdvice()));
++        p.setFollowUpDate(r.getFollowUpDate());
++        try {
++            p.setMedicines(json.writeValueAsString(r.getMedicines() == null ? List.of() : r.getMedicines()));
++        } catch (JsonProcessingException e) {
++            throw new IllegalArgumentException("Medicines could not be saved.");
++        }
++        return toDto(prescriptions.save(p));
++    }
++
++    public PrescriptionResponseDTO get(Long id) {
++        return prescriptions.findById(id).map(this::toDto)
++                .orElseThrow(() -> new NoSuchElementException("Prescription not found with id: " + id));
++    }
++
++    public List<PrescriptionResponseDTO> forPatient(Long patientId) {
++        return prescriptions.findByPatientIdOrderByCreatedAtDesc(patientId).stream().map(this::toDto).toList();
++    }
++
++    public List<PrescriptionResponseDTO> forAppointment(Long appointmentId) {
++        return prescriptions.findByAppointmentIdOrderByCreatedAtDesc(appointmentId).stream().map(this::toDto).toList();
++    }
++
++    private PrescriptionResponseDTO toDto(Prescription p) {
++        PrescriptionResponseDTO d = new PrescriptionResponseDTO();
++        d.setId(p.getId());
++        d.setPrescriptionNumber(p.getPrescriptionNumber());
++        d.setPatientId(p.getPatient().getId());
++        d.setPatientName(p.getPatient().getFirstName() + " " + p.getPatient().getLastName());
++        d.setDoctorId(p.getDoctor().getId());
++        d.setDoctorName(p.getDoctor().getFirstName() + " " + p.getDoctor().getLastName());
++        d.setDoctorSpecialization(p.getDoctor().getSpecialization());
++        d.setAppointmentId(p.getAppointment() == null ? null : p.getAppointment().getId());
++        d.setSummary(p.getSummary());
++        d.setDiagnosis(p.getDiagnosis());
++        d.setAdvice(p.getAdvice());
++        d.setFollowUpDate(p.getFollowUpDate());
++        d.setCreatedAt(p.getCreatedAt());
++        try {
++            d.setMedicines(p.getMedicines() == null || p.getMedicines().isBlank() ? List.of()
++                    : json.readValue(p.getMedicines(), new TypeReference<>() {}));
++        } catch (JsonProcessingException e) {
++            d.setMedicines(List.of()); // older free-text rows
++        }
++        return d;
++    }
++
++    private static boolean notBlank(String s) { return s != null && !s.isBlank(); }
++    private static String trim(String s) { return notBlank(s) ? s.trim() : null; }
++}
+diff --git a/src/main/java/com/Digi_Med/Hospital/Management/services/TumourBoardService.java b/src/main/java/com/Digi_Med/Hospital/Management/services/TumourBoardService.java
+new file mode 100644
+index 0000000..c783b75
+--- /dev/null
++++ b/src/main/java/com/Digi_Med/Hospital/Management/services/TumourBoardService.java
+@@ -0,0 +1,93 @@
++package com.Digi_Med.Hospital.Management.services;
++
++import com.Digi_Med.Hospital.Management.dtos.TumourBoardDecision;
++import com.Digi_Med.Hospital.Management.dtos.TumourBoardRequest;
++import com.Digi_Med.Hospital.Management.dtos.TumourBoardResponseDTO;
++import com.Digi_Med.Hospital.Management.models.TumourBoardCase;
++import com.Digi_Med.Hospital.Management.repository.DoctorRepository;
++import com.Digi_Med.Hospital.Management.repository.PatientRepository;
++import com.Digi_Med.Hospital.Management.repository.TumourBoardRepository;
++import org.springframework.stereotype.Service;
++
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++import java.util.List;
++import java.util.NoSuchElementException;
++
++@Service
++public class TumourBoardService {
++
++    private final TumourBoardRepository board;
++    private final PatientRepository patients;
++    private final DoctorRepository doctors;
++
++    public TumourBoardService(TumourBoardRepository board, PatientRepository patients, DoctorRepository doctors) {
++        this.board = board;
++        this.patients = patients;
++        this.doctors = doctors;
++    }
++
++    public TumourBoardResponseDTO refer(TumourBoardRequest r) {
++        if (board.existsByPatientIdAndStatus(r.getPatientId(), "QUEUED")) {
++            throw new IllegalStateException("This patient is already on the board agenda.");
++        }
++        TumourBoardCase c = new TumourBoardCase();
++        c.setPatient(patients.findById(r.getPatientId())
++                .orElseThrow(() -> new NoSuchElementException("Patient not found with id: " + r.getPatientId())));
++        c.setPresenter(doctors.findById(r.getPresenterId())
++                .orElseThrow(() -> new NoSuchElementException("Doctor not found with id: " + r.getPresenterId())));
++        c.setMeetingDate(r.getMeetingDate());
++        c.setQuestion(r.getQuestion().trim());
++        c.setCupCaseId(r.getCupCaseId());
++        c.setCupSnapshot(r.getCupSnapshot());
++        return toDto(board.save(c));
++    }
++
++    public List<TumourBoardResponseDTO> all() {
++        return board.findAllByOrderByMeetingDateAscCreatedAtAsc().stream().map(this::toDto).toList();
++    }
++
++    public List<TumourBoardResponseDTO> forPatient(Long patientId) {
++        return board.findByPatientIdOrderByMeetingDateDesc(patientId).stream().map(this::toDto).toList();
++    }
++
++    public TumourBoardResponseDTO decide(Long id, TumourBoardDecision d) {
++        TumourBoardCase c = board.findById(id)
++                .orElseThrow(() -> new NoSuchElementException("Board case not found with id: " + id));
++        if ("DISCUSSED".equals(d.getStatus()) && (d.getDecision() == null || d.getDecision().isBlank())) {
++            throw new IllegalArgumentException("Write down what the board decided.");
++        }
++        if ("DEFERRED".equals(d.getStatus())) {
++            // Not reached this week: keep it on the agenda for the next meeting.
++            LocalDate base = c.getMeetingDate().isBefore(LocalDate.now()) ? LocalDate.now() : c.getMeetingDate();
++            c.setMeetingDate(base.plusDays(7));
++            c.setStatus("QUEUED");
++            return toDto(board.save(c));
++        }
++        c.setStatus("DISCUSSED");
++        c.setDecision(d.getDecision().trim());
++        c.setAttendees(d.getAttendees());
++        c.setDiscussedAt(LocalDateTime.now());
++        return toDto(board.save(c));
++    }
++
++    private TumourBoardResponseDTO toDto(TumourBoardCase c) {
++        TumourBoardResponseDTO d = new TumourBoardResponseDTO();
++        d.setId(c.getId());
++        d.setPatientId(c.getPatient().getId());
++        d.setPatientName(c.getPatient().getFirstName() + " " + c.getPatient().getLastName());
++        d.setPatientRegistrationNumber(c.getPatient().getRegistrationNumber());
++        d.setPresenterId(c.getPresenter().getId());
++        d.setPresenterName(c.getPresenter().getFirstName() + " " + c.getPresenter().getLastName());
++        d.setMeetingDate(c.getMeetingDate());
++        d.setQuestion(c.getQuestion());
++        d.setCupCaseId(c.getCupCaseId());
++        d.setCupSnapshot(c.getCupSnapshot());
++        d.setStatus(c.getStatus());
++        d.setDecision(c.getDecision());
++        d.setAttendees(c.getAttendees());
++        d.setCreatedAt(c.getCreatedAt());
++        d.setDiscussedAt(c.getDiscussedAt());
++        return d;
++    }
 +}
 diff --git a/src/main/resources/application-dev.properties b/src/main/resources/application-dev.properties
 new file mode 100644

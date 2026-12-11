@@ -1,199 +1,170 @@
 import clsx from 'clsx';
-import { motion } from 'framer-motion';
-import { AlertTriangle, ArrowUp, FileText, Maximize2, ShieldAlert, Sparkles, Square } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  AlertTriangle,
+  ArrowUp,
+  CalendarClock,
+  ClipboardList,
+  Compass,
+  History,
+  Maximize2,
+  Pill,
+  ShieldAlert,
+  Sparkles,
+  ArrowUpRight,
+} from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Tag } from '../../components/ui';
-import { fmtDate } from '../../lib/format';
-import { answer, brief, sourcesFor } from './engine';
+import { useCupCases, usePatientBoard, usePatientNotes } from '../../api/hooks';
+import { answer, answerTopic, glance, QUICK, recordOf } from './engine';
 
-// Conversation kept in memory per patient for this session only (never stored in the browser).
+// Last few questions per patient, for this session only (never written to the browser's storage).
 const memory = new Map();
+const ICONS = { allergy: ShieldAlert, meds: Pill, last: History, plan: ClipboardList, origin: Compass, next: CalendarClock };
 
-const CHIPS = ['Summarise this patient', 'Any allergies?', 'Current medicines?', 'When is the next visit?', 'Emergency contact?'];
-
-function Citation({ n, onOpen, active }) {
+function Source({ source }) {
+  if (!source) return null;
   return (
-    <button
-      onClick={() => onOpen(n)}
-      className={clsx('mx-0.5 inline-flex h-[18px] min-w-[18px] -translate-y-1 items-center justify-center rounded-tag px-1 align-baseline font-mono text-[11px] font-medium transition', active ? 'bg-teal text-white' : 'bg-teal-tint text-teal-dark hover:bg-teal hover:text-white')}
-      aria-label={`Open source ${n}`}
-    >
-      {n}
-    </button>
+    <Link to={source.to} className="mt-1.5 inline-flex items-center gap-1 text-xs font-medium text-ink-muted hover:text-teal">
+      From {source.label} <ArrowUpRight className="h-3 w-3" />
+    </Link>
   );
 }
 
-/** Reveals text word by word; Stop finishes instantly. */
-function useTypewriter(full, run) {
-  const [n, setN] = useState(run ? 0 : full.length);
-  useEffect(() => {
-    if (!run) return setN(full.length);
-    setN(0);
-    const words = full.split(/(\s+)/);
-    let i = 0;
-    const t = setInterval(() => {
-      i += 2;
-      setN(words.slice(0, i).join('').length);
-      if (i >= words.length) clearInterval(t);
-    }, 38);
-    return () => clearInterval(t);
-  }, [full, run]);
-  return [full.slice(0, n), n < full.length, () => setN(full.length)];
-}
-
-function Message({ m, onCite, activeCite, onDone }) {
-  const [text, typing, stop] = useTypewriter(m.text, m.fresh);
-  useEffect(() => {
-    if (!typing && m.fresh) onDone(m.id);
-  }, [typing, m, onDone]);
-  if (m.role === 'user')
-    return (
-      <motion.div initial={{ opacity: 0, x: 10 }} animate={{ opacity: 1, x: 0 }} className="ml-10 rounded-lg rounded-br-sm bg-teal px-3.5 py-2 text-md text-white">
-        {m.text}
-      </motion.div>
-    );
-  return (
-    <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} className={clsx('mr-6 rounded-lg rounded-bl-sm border px-3.5 py-2.5 text-md leading-relaxed', m.notFound ? 'border-line bg-sunk text-ink-muted' : 'border-line bg-card')}>
-      {text}
-      {typing && <span className="ml-0.5 inline-block h-4 w-1.5 translate-y-0.5 animate-breathe bg-teal" aria-hidden="true" />}
-      {!typing && m.refs?.map((n) => <Citation key={n} n={n} onOpen={onCite} active={activeCite === n} />)}
-      {typing && (
-        <button onClick={stop} className="ml-2 inline-flex items-center gap-1 rounded border border-line px-1.5 text-xs text-ink-muted hover:bg-sunk">
-          <Square className="h-2.5 w-2.5 fill-current" /> Stop
-        </button>
-      )}
-    </motion.div>
-  );
-}
+const toneCls = {
+  alert: 'bg-brick-tint text-brick',
+  warn: 'bg-gold-tint text-gold',
+  muted: 'bg-sunk text-ink-muted',
+};
 
 export default function AskPanel({ patient, visits = [], full = false }) {
-  const sources = useMemo(() => sourcesFor(patient, visits), [patient, visits]);
-  const items = useMemo(() => brief(patient, visits, sources), [patient, visits, sources]);
-  const [messages, setMessages] = useState(() => memory.get(patient.id) || []);
+  const notes = usePatientNotes(patient.id);
+  const cup = useCupCases(patient.id);
+  const board = usePatientBoard(patient.id);
+  const r = useMemo(
+    () => recordOf({ patient, visits, notes: notes.data || [], cup: cup.data?.[0] || null, board: board.data || [] }),
+    [patient, visits, notes.data, cup.data, board.data]
+  );
+  const lines = useMemo(() => glance(r), [r]);
+  const [log, setLog] = useState(() => memory.get(patient.id) || []);
   const [q, setQ] = useState('');
-  const [activeCite, setActiveCite] = useState(null);
-  const end = useRef(null);
+  const [showOld, setShowOld] = useState(false);
+  const loading = notes.isPending || board.isPending;
 
   useEffect(() => {
-    memory.set(patient.id, messages.map((m) => ({ ...m, fresh: false })));
-  }, [messages, patient.id]);
-  useEffect(() => {
-    if (messages.length) end.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages.length]);
+    memory.set(patient.id, log.slice(-6));
+  }, [log, patient.id]);
 
-  const ask = (text) => {
-    const question = text.trim();
-    if (!question) return;
-    const a = answer(question, patient, visits, sources);
-    const id = Date.now();
-    setMessages((ms) => [...ms, { id: id - 1, role: 'user', text: question }, { id, role: 'ai', fresh: true, ...a }]);
+  const push = (question, a) => setLog((l) => [...l, { id: Date.now(), question, ...a }]);
+  const ask = (e) => {
+    e.preventDefault();
+    if (!q.trim()) return;
+    push(q.trim(), answer(q, r));
     setQ('');
   };
-  const done = (id) => setMessages((ms) => ms.map((m) => (m.id === id ? { ...m, fresh: false } : m)));
-  const openCite = (n) => {
-    setActiveCite(n);
-    document.getElementById(`src-${n}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  };
+  const latest = log[log.length - 1];
+  const earlier = log.slice(0, -1).reverse();
 
   return (
     <div className="flex h-full flex-col">
       <div className="flex-1 space-y-5 overflow-y-auto p-5">
-        <div className="flex items-center justify-between">
-          <p className="text-sm text-ink-muted">
-            Read {patient.firstName}'s record: {visits.length} visits, {sources.length} sources
-          </p>
-          {!full && (
-            <Link to={`/ask/${patient.id}`} className="link inline-flex items-center gap-1 text-sm">
-              <Maximize2 className="h-3.5 w-3.5" /> Full screen
-            </Link>
-          )}
-        </div>
-
-        <section>
-          <h3 className="mb-2 text-sm font-semibold uppercase tracking-[.06em] text-ink-faint">Patient brief</h3>
-          <ul className="space-y-2">
-            {items.map((b, i) => (
+        <section aria-label="At a glance">
+          <div className="mb-2 flex items-center justify-between">
+            <h3 className="text-sm font-semibold uppercase tracking-[.06em] text-ink-faint">At a glance</h3>
+            {!full && (
+              <Link to={`/ask/${patient.id}`} className="inline-flex items-center gap-1 text-xs font-medium text-ink-muted hover:text-teal">
+                <Maximize2 className="h-3 w-3" /> Bigger
+              </Link>
+            )}
+          </div>
+          <ul className="space-y-1.5">
+            {lines.map((l, i) => (
               <motion.li
                 key={i}
                 initial={{ opacity: 0, x: -6 }}
                 animate={{ opacity: 1, x: 0 }}
-                transition={{ delay: 0.1 + i * 0.08 }}
-                className={clsx('flex gap-2 rounded px-3 py-2 text-md', b.alert ? 'bg-brick-tint text-brick' : b.warn ? 'bg-gold-tint text-gold' : 'bg-sunk')}
+                transition={{ delay: 0.05 + i * 0.07 }}
+                className={clsx('rounded px-3 py-2 text-md', toneCls[l.tone] || 'bg-sunk text-ink')}
               >
-                {b.alert ? <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" /> : b.warn ? <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> : <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-teal" />}
-                <span className={b.alert ? 'font-semibold' : ''}>
-                  {b.text}
-                  {b.refs.filter(Boolean).map((n) => (
-                    <Citation key={n} n={n} onOpen={openCite} active={activeCite === n} />
-                  ))}
-                </span>
+                <span className={clsx(l.tone === 'alert' && 'font-semibold')}>{l.text}</span>
+                {loading && i > 0 && <span className="ml-1 text-ink-faint">…</span>}
               </motion.li>
             ))}
           </ul>
         </section>
 
-        <section>
-          <h3 className="mb-2 text-sm font-semibold uppercase tracking-[.06em] text-ink-faint">Ask about this record</h3>
-          <div className="flex flex-wrap gap-1.5">
-            {CHIPS.map((c) => (
-              <button key={c} onClick={() => ask(c)} className="rounded-full border border-line bg-card px-3 py-1.5 text-sm font-medium text-ink-2 transition hover:-translate-y-0.5 hover:border-teal hover:text-teal">
-                {c}
-              </button>
-            ))}
+        <section aria-label="Quick questions">
+          <div className="grid grid-cols-2 gap-2">
+            {QUICK.map((t, i) => {
+              const Icon = ICONS[t.id];
+              return (
+                <motion.button
+                  key={t.id}
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ delay: 0.15 + i * 0.04 }}
+                  whileTap={{ scale: 0.97 }}
+                  onClick={() => push(t.label, answerTopic(t.id, r))}
+                  className={clsx(
+                    'flex min-h-[48px] items-center gap-2.5 rounded border px-3 text-left text-md font-semibold transition-colors',
+                    latest?.question === t.label ? 'border-teal bg-teal-soft text-teal-dark' : 'border-line bg-card text-ink-2 hover:border-teal hover:text-teal'
+                  )}
+                >
+                  <Icon className="h-4 w-4 shrink-0" strokeWidth={1.75} /> {t.label}
+                </motion.button>
+              );
+            })}
           </div>
         </section>
 
-        {messages.length > 0 && (
-          <section className="space-y-3" aria-live="polite">
-            {messages.map((m) => (
-              <Message key={m.id} m={m} onCite={openCite} activeCite={activeCite} onDone={done} />
-            ))}
-          </section>
-        )}
-
-        <section>
-          <h3 className="mb-2 text-sm font-semibold uppercase tracking-[.06em] text-ink-faint">Sources</h3>
-          <ol className="space-y-1">
-            {sources.map((s) => (
-              <li
-                key={s.n}
-                id={`src-${s.n}`}
-                className={clsx('flex items-start gap-2 rounded px-2 py-1.5 text-sm transition-colors duration-500', activeCite === s.n ? 'bg-teal-tint' : '')}
+        <section aria-live="polite" aria-label="Answer">
+          <AnimatePresence mode="wait">
+            {latest && (
+              <motion.div
+                key={latest.id}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.22 }}
+                className={clsx('rounded-lg border px-4 py-3', latest.tone === 'alert' ? 'border-brick/30 bg-brick-tint' : latest.tone === 'warn' ? 'border-gold/30 bg-gold-tint' : 'border-line bg-card')}
               >
-                <span className="font-mono text-ink-faint">[{s.n}]</span>
-                <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-faint" />
-                <span className="min-w-0">
-                  <span className="font-medium text-ink-2">{s.label}</span> <span className="font-mono text-ink-faint">· {fmtDate(s.date)}</span>
-                  <span className="block truncate text-ink-muted">{s.field}</span>
-                </span>
-              </li>
-            ))}
-          </ol>
+                <p className="text-xs font-semibold uppercase tracking-[.06em] text-ink-faint">{latest.question}</p>
+                <p className={clsx('mt-1 text-base leading-relaxed', latest.tone === 'alert' ? 'font-semibold text-brick' : latest.tone === 'muted' ? 'text-ink-muted' : 'text-ink')}>
+                  {latest.tone === 'warn' && <AlertTriangle className="mr-1 inline h-4 w-4 -translate-y-px text-gold" />}
+                  {latest.text}
+                </p>
+                <Source source={latest.source} />
+              </motion.div>
+            )}
+          </AnimatePresence>
+          {earlier.length > 0 && (
+            <div className="mt-2">
+              <button onClick={() => setShowOld((s) => !s)} className="text-sm text-ink-muted hover:text-ink" aria-expanded={showOld}>
+                {showOld ? 'Hide' : 'Show'} earlier ({earlier.length})
+              </button>
+              {showOld && (
+                <ul className="mt-2 space-y-1.5">
+                  {earlier.map((m) => (
+                    <li key={m.id} className="rounded bg-sunk px-3 py-2 text-md">
+                      <span className="text-ink-muted">{m.question}: </span>
+                      {m.text}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </section>
-        <div ref={end} />
       </div>
 
-      <form
-        onSubmit={(e) => (e.preventDefault(), ask(q))}
-        className="border-t border-line bg-sunk/70 p-4"
-      >
+      <form onSubmit={ask} className="border-t border-line bg-sunk/70 p-4">
         <div className="relative">
-          <input
-            className="input pr-12"
-            placeholder={`Ask anything about ${patient.firstName}…`}
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            aria-label={`Ask about ${patient.firstName}`}
-          />
-          <button type="submit" disabled={!q.trim()} aria-label="Send" className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded bg-teal text-white transition hover:bg-teal-dark disabled:opacity-40">
+          <input className="input pr-12" placeholder="Or type a question…" value={q} onChange={(e) => setQ(e.target.value)} aria-label={`Ask about ${patient.firstName}`} />
+          <button type="submit" disabled={!q.trim()} aria-label="Ask" className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded bg-teal text-white transition hover:bg-teal-dark disabled:opacity-40">
             <ArrowUp className="h-4 w-4" />
           </button>
         </div>
-        <p className="mt-2 flex flex-wrap items-center gap-2 text-xs text-ink-muted">
-          <Tag tone="neutral" className="!text-xs">Record lookup · no AI model connected</Tag>
-          Suggestions, not a diagnosis. Utsho cannot order or sign.
-        </p>
+        <p className="mt-2 text-xs text-ink-muted">Reads only {patient.firstName}'s record. No AI model is connected. Not a diagnosis.</p>
       </form>
     </div>
   );
@@ -209,4 +180,3 @@ export function AskPanelTitle() {
     </span>
   );
 }
-

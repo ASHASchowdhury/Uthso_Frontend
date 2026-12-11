@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
-import { appointments, doctors, patients } from './endpoints';
-import { isoDate } from '../lib/format';
+import { appointments, board, cup, doctors, notes, patients } from './endpoints';
+import { fmtDate, isoDate } from '../lib/format';
 
 const CLINICAL = 30_000;
 
@@ -69,3 +69,40 @@ export const useDoctorStatus = () =>
     invalidate: [['doctors'], ['doctor']],
     success: (_, v) => (v.active ? 'Doctor activated' : 'Doctor deactivated'),
   });
+
+/* ---------- visit notes & prescriptions ---------- */
+export const usePatientNotes = (id) =>
+  useQuery({ queryKey: ['notes', String(id)], queryFn: () => notes.byPatient(id), enabled: !!id });
+export const useSaveNote = () =>
+  useClinicalMutation(notes.create, {
+    invalidate: [['notes'], ['appointments']],
+    success: (n) => `Note saved for ${n.patientName}`,
+    inlineStatuses: [400],
+  });
+
+/* ---------- tumour board ---------- */
+export const useBoard = () => useQuery({ queryKey: ['board'], queryFn: board.list, staleTime: CLINICAL });
+export const usePatientBoard = (id) =>
+  useQuery({ queryKey: ['board', 'patient', String(id)], queryFn: () => board.byPatient(id), enabled: !!id });
+export const useRefer = () =>
+  useClinicalMutation(board.refer, {
+    invalidate: [['board']],
+    success: (c) => `${c.patientName} added to the ${fmtDate(c.meetingDate)} board`,
+    inlineStatuses: [400, 409],
+  });
+export const useDecide = () =>
+  useClinicalMutation(({ id, ...body }) => board.decide(id, body), {
+    invalidate: [['board']],
+    success: (c) => (c.status === 'DISCUSSED' ? `Decision recorded for ${c.patientName}` : `${c.patientName} moved to the ${fmtDate(c.meetingDate)} board`),
+    inlineStatuses: [400],
+  });
+
+/* ---------- CUP origin model ---------- */
+export const useCupModel = () =>
+  useQuery({ queryKey: ['cup', 'model'], queryFn: cup.model, staleTime: 10 * 60_000, retry: 0 });
+export const useCupCases = (patientId) =>
+  useQuery({ queryKey: ['cup', 'cases', String(patientId)], queryFn: () => cup.cases(patientId), enabled: !!patientId, retry: 0 });
+export const useStage1 = () =>
+  useClinicalMutation(cup.stage1, { invalidate: [['cup', 'cases']], inlineStatuses: [422, 503] });
+export const useStage2 = () =>
+  useClinicalMutation(cup.stage2, { invalidate: [['cup', 'cases']], inlineStatuses: [422, 503] });
