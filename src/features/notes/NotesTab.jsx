@@ -1,15 +1,18 @@
 import clsx from 'clsx';
 import { addDays, addMonths } from 'date-fns';
 import { motion } from 'framer-motion';
-import { CalendarCheck, Minus, Moon, NotebookPen, Plus, Printer, ShieldAlert, Sun, Sunset, Trash2 } from 'lucide-react';
-import { useId, useMemo, useState } from 'react';
+import { CalendarCheck, FileSignature, Minus, Moon, NotebookPen, Plus, Printer, ShieldAlert, Sun, Sunset, Trash2 } from 'lucide-react';
+import { useId, useState } from 'react';
+import { format, parseISO } from 'date-fns';
 import { useSearchParams } from 'react-router-dom';
-import { usePatientNotes, useSaveNote } from '../../api/hooks';
-import { useAuth } from '../../auth/AuthProvider';
+import { notes as notesApi } from '../../api/endpoints';
+import { useChangeAppointment, usePatientNotes, useSaveNote } from '../../api/hooks';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import toast from 'react-hot-toast';
 import { SidePanel } from '../../components/Overlays';
 import { Stagger } from '../../components/motion';
 import { Button, Card, EmptyState, ErrorState, Field, SkeletonRows, Tag } from '../../components/ui';
-import { fmtDate, fmtDay, fmtTime, isoDate } from '../../lib/format';
+import { fmtDate, fmtDay, isoDate } from '../../lib/format';
 import { ServerErrors } from '../origin/forms';
 
 const TIMING = ['After food', 'Before food', 'At bedtime', 'With food', ''];
@@ -85,19 +88,43 @@ function DoseBuilder({ value, onChange, name }) {
 }
 
 /* ---------- composer ---------- */
-function Composer({ patient, visits, visitId, onDone }) {
+/* ---------- the note's text: plain, readable anywhere; medicine lines start with ℞ ---------- */
+const medLine = (m) => `℞ ${[m.name.trim(), m.strength.trim()].filter(Boolean).join(' ')} · ${m.dose.join('+')}${m.timing ? ` · ${m.timing}` : ''}${m.days ? ` · ${m.days} days` : ''}`;
+function composeText({ summary, diagnosis, meds, advice, follow }) {
+  return [
+    summary.trim(),
+    diagnosis.trim() && `Diagnosis: ${diagnosis.trim()}`,
+    meds.length && meds.map(medLine).join('\n'),
+    advice.trim() && `Advice: ${advice.trim()}`,
+    follow && `Follow-up: ${fmtDate(follow)}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+/** Splits a saved note back into parts for display. */
+function parseText(text = '') {
+  const out = { body: [], meds: [], diagnosis: null, advice: null, follow: null };
+  for (const line of text.split('\n')) {
+    if (line.startsWith('℞ ')) {
+      const [name, dose, ...rest] = line.slice(2).split(' · ');
+      out.meds.push({ name, dose, rest: rest.join(' · ') });
+    } else if (line.startsWith('Diagnosis: ')) out.diagnosis = line.slice(11);
+    else if (line.startsWith('Advice: ')) out.advice = line.slice(8);
+    else if (line.startsWith('Follow-up: ')) out.follow = line.slice(11);
+    else out.body.push(line);
+  }
+  out.body = out.body.join('\n').trim();
+  return out;
+}
+
+function Composer({ patient, visits, onDone }) {
   const uid = useId();
-  const { user } = useAuth();
   const save = useSaveNote();
+  const change = useChangeAppointment();
   const today = isoDate(new Date());
-  const linkable = useMemo(
-    () => visits.filter((v) => v.status !== 'CANCELLED').sort((a, b) => (b.appointmentDate + b.appointmentTime).localeCompare(a.appointmentDate + a.appointmentTime)).slice(0, 8),
-    [visits]
-  );
-  const todays = linkable.find((v) => v.appointmentDate === today && v.status !== 'COMPLETED');
-  // null = not chosen yet, so today's visit is picked once the visit list arrives
-  const [chosen, setVisit] = useState(visitId || null);
-  const visit = chosen ?? (todays ? String(todays.id) : '');
+  const todays = visits.find((v) => format(parseISO(v.start), 'yyyy-MM-dd') === today && ['BOOKED', 'CHECKED_IN'].includes(v.status));
+  const [markSeen, setMarkSeen] = useState(true);
+  const [toList, setToList] = useState(true);
   const [summary, setSummary] = useState('');
   const [diagnosis, setDiagnosis] = useState('');
   const [meds, setMeds] = useState([]);
@@ -105,50 +132,48 @@ function Composer({ patient, visits, visitId, onDone }) {
   const [follow, setFollow] = useState('');
   const [local, setLocal] = useState(null);
   const words = allergyWords(patient.allergies);
-  const doctorId = user?.doctorId || linkable.find((v) => String(v.id) === visit)?.doctorId;
 
   const add = (prefix) => setSummary((s) => (s && !s.endsWith('\n') ? `${s}\n` : s) + prefix);
   const setMed = (key, patch) => setMeds((ms) => ms.map((m) => (m.key === key ? { ...m, ...patch } : m)));
 
-  const submit = (e) => {
-    e.preventDefault();
+  const submit = (sign) => {
     const errs = {};
     const filled = meds.filter((m) => m.name.trim());
     if (!summary.trim() && !diagnosis.trim() && !filled.length && !advice.trim()) errs.summary = 'Write a summary, a diagnosis, advice or at least one medicine.';
-    if (!doctorId) errs.doctor = 'Sign in as a doctor, or link the note to a visit, so we know who wrote it.';
     setLocal(errs);
     if (Object.keys(errs).length) return;
+    const title = diagnosis.trim() ? `Clinic note: ${diagnosis.trim()}`.slice(0, 200) : `Clinic note ${fmtDate(today)}`;
     save.mutate(
       {
         patientId: patient.id,
-        doctorId,
-        appointmentId: visit ? Number(visit) : null,
-        summary,
-        diagnosis,
-        advice,
-        followUpDate: follow || null,
-        medicines: filled.map((m) => ({ name: m.name.trim(), strength: m.strength.trim() || null, dose: m.dose.join('+'), timing: m.timing || null, days: Number(m.days) || null })),
+        note: { title, text: composeText({ summary, diagnosis, meds: filled, advice, follow }), type: 'CLINIC_NOTE', sign },
+        medicines: toList
+          ? filled.map((m) => ({
+              name: m.name.trim(),
+              dose: m.strength.trim() || null,
+              frequency: [m.dose.join('+'), m.timing, m.days && `${m.days} days`].filter(Boolean).join(', ').slice(0, 100),
+              route: 'oral',
+              startDate: today,
+            }))
+          : [],
       },
-      { onSuccess: onDone }
+      {
+        onSuccess: () => {
+          if (todays && markSeen) change.mutate({ id: todays.id, version: todays.version, status: 'SEEN' });
+          onDone();
+        },
+      }
     );
   };
 
   return (
-    <form onSubmit={submit} className="space-y-5 p-5">
+    <form onSubmit={(e) => (e.preventDefault(), submit(true))} className="space-y-5 p-5">
       {words.length > 0 && (
         <p className="flex items-center gap-2 rounded bg-brick-tint px-3 py-1.5 text-md font-semibold text-brick" role="note">
           <ShieldAlert className="h-4 w-4" /> Allergy: {patient.allergies}
         </p>
       )}
       {words.length > 0 && <p className="-mt-3 text-sm text-ink-muted">Utsho flags medicine names that match the allergy or its common drug family. It can't catch everything, so check yourself.</p>}
-      <Field id={`${uid}-v`} label="Visit" hint={visit ? 'Saving marks this visit as seen.' : 'Optional. Notes can stand on their own.'}>
-        <select id={`${uid}-v`} className="input" value={visit} onChange={(e) => setVisit(e.target.value)}>
-          <option value="">Not linked to a visit</option>
-          {linkable.map((v) => (
-            <option key={v.id} value={v.id}>{fmtDay(v.appointmentDate)} {fmtTime(v.appointmentTime)} · {v.doctorName} · {v.symptoms || 'Consultation'}</option>
-          ))}
-        </select>
-      </Field>
 
       <Field id={`${uid}-s`} label="Visit summary" error={local?.summary}>
         <div className="mb-1.5 flex flex-wrap gap-1.5">
@@ -195,6 +220,11 @@ function Composer({ patient, visits, visitId, onDone }) {
             );
           })}
         </ul>
+        {meds.length > 0 && (
+          <label className="mt-2 flex items-center gap-2 text-md text-ink-2">
+            <input type="checkbox" className="h-4 w-4 accent-teal" checked={toList} onChange={(e) => setToList(e.target.checked)} /> Also add them to the medication list
+          </label>
+        )}
       </fieldset>
 
       <Field id={`${uid}-a`} label="Advice">
@@ -210,19 +240,41 @@ function Composer({ patient, visits, visitId, onDone }) {
           ))}
           <input id={`${uid}-f`} type="date" className="input w-auto" min={isoDate(new Date())} value={follow} onChange={(e) => setFollow(e.target.value)} />
         </div>
+        {follow && <p className="mt-1 text-sm text-ink-muted">Book it from the schedule once the note is saved.</p>}
       </Field>
 
-      {local?.doctor && <p className="text-md font-medium text-brick" role="alert">{local.doctor}</p>}
+      {todays && (
+        <label className="flex items-center gap-2 rounded bg-teal-soft px-3 py-2 text-md">
+          <input type="checkbox" className="h-4 w-4 accent-teal" checked={markSeen} onChange={(e) => setMarkSeen(e.target.checked)} />
+          Mark today's {format(parseISO(todays.start), 'HH:mm')} visit as seen
+        </label>
+      )}
       <ServerErrors error={save.error && save.error.status !== 0 ? save.error : null} />
-      <Button type="submit" size="lg" className="w-full" loading={save.isPending} icon={NotebookPen}>Save note</Button>
+      <div className="flex gap-2">
+        <Button type="submit" size="lg" className="flex-1" loading={save.isPending} icon={FileSignature}>Sign and save</Button>
+        <Button type="button" size="lg" variant="secondary" disabled={save.isPending} onClick={() => submit(false)}>Save draft</Button>
+      </div>
     </form>
   );
+}
+
+const TYPE_LABEL = { CLINIC_NOTE: 'Clinic note', PROGRESS_NOTE: 'Progress note', NURSING_NOTE: 'Nursing note', BOARD_OUTCOME: 'Board outcome', CUP_DECISION: 'Origin decision', PATIENT_EXPLANATION: 'For the patient' };
+
+function useSign(patientId) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: notesApi.sign,
+    onSuccess: () => (qc.invalidateQueries({ queryKey: ['notes', String(patientId)] }), toast.success('Note signed')),
+    onError: (e) => toast.error(e.message),
+  });
 }
 
 /* ---------- a saved note, printable ---------- */
 function NoteCard({ n, patient }) {
   const [open, setOpen] = useState(false);
-  const long = (n.summary || '').length > 260;
+  const sign = useSign(patient.id);
+  const t = parseText(n.text);
+  const long = t.body.length > 260;
   const print = () => {
     const el = document.querySelector(`[data-note="${n.id}"]`);
     el?.classList.add('printing');
@@ -230,52 +282,55 @@ function NoteCard({ n, patient }) {
     el?.classList.remove('printing');
   };
   return (
-    <Stagger.Item as="article" className="print-note rounded border border-line bg-card shadow-card" data-note={n.id}>
+    <Stagger.Item as="article" className={clsx('print-note rounded border bg-card shadow-card', n.enteredInError ? 'border-line opacity-60' : 'border-line')} data-note={n.id}>
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3">
-        <div>
-          <p className="font-serif text-lg font-semibold">{fmtDay(n.createdAt)}</p>
-          <p className="text-sm text-ink-muted">Dr. {n.doctorName} · {n.doctorSpecialization}</p>
+        <div className="min-w-0">
+          <p className="font-serif text-lg font-semibold">{n.title}</p>
+          <p className="text-sm text-ink-muted">{fmtDay(n.date)} · {n.author}{n.specialty ? ` · ${n.specialty}` : ''}</p>
         </div>
-        <div className="flex items-center gap-2">
-          {n.followUpDate && <Tag tone="teal" icon={CalendarCheck}>Back on {fmtDate(n.followUpDate)}</Tag>}
+        <div className="flex flex-wrap items-center gap-2">
+          <Tag tone="neutral">{TYPE_LABEL[n.type] || n.type}</Tag>
+          {n.status === 'DRAFT' ? <Tag tone="gold">Draft</Tag> : <Tag tone="moss">Signed</Tag>}
+          {n.enteredInError && <Tag tone="brick">Entered in error</Tag>}
+          {t.follow && <Tag tone="teal" icon={CalendarCheck}>Back on {t.follow}</Tag>}
+          {n.status === 'DRAFT' && <Button size="sm" variant="secondary" icon={FileSignature} loading={sign.isPending} onClick={() => sign.mutate(n.id)} className="no-print">Sign</Button>}
           <Button size="sm" variant="quiet" icon={Printer} onClick={print} className="no-print">Print</Button>
         </div>
       </header>
       <div className="space-y-4 px-5 py-4">
         <div className="print-only hidden">
-          <p className="font-semibold">{patient.fullName} · {patient.age} y · {patient.gender} · {patient.registrationNumber}</p>
+          <p className="font-semibold">{patient.name} · {patient.age} y · {patient.sex} · {patient.mrn}</p>
           {patient.allergies && <p>Allergy: {patient.allergies}</p>}
         </div>
-        {n.diagnosis && <p className="text-base"><span className="text-sm font-semibold uppercase tracking-wide text-ink-faint">Dx </span>{n.diagnosis}</p>}
-        {n.summary && (
+        {t.diagnosis && <p className="text-base"><span className="text-sm font-semibold uppercase tracking-wide text-ink-faint">Dx </span>{t.diagnosis}</p>}
+        {t.body && (
           <div>
-            <p className={clsx('whitespace-pre-line text-md text-ink-2', !open && long && 'line-clamp-4')}>{n.summary}</p>
+            <p className={clsx('whitespace-pre-line text-md text-ink-2', !open && long && 'line-clamp-4')}>{t.body}</p>
             {long && <button className="link mt-1 text-sm no-print" onClick={() => setOpen((o) => !o)}>{open ? 'Show less' : 'Read all'}</button>}
           </div>
         )}
-        {n.medicines?.length > 0 && (
+        {t.meds.length > 0 && (
           <div>
             <p className="mb-1.5 font-serif text-xl text-ink-faint">℞</p>
             <ul className="divide-y divide-line rounded border border-line">
-              {n.medicines.map((m, i) => (
+              {t.meds.map((m, i) => (
                 <li key={i} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2">
-                  <span className="min-w-[160px] flex-1"><b>{m.name}</b> {m.strength && <span className="text-ink-muted">{m.strength}</span>}</span>
+                  <span className="min-w-[160px] flex-1 font-semibold">{m.name}</span>
                   <DosePills dose={m.dose} />
-                  <span className="w-[96px] text-sm text-ink-muted">{m.timing}</span>
-                  <span className="w-[64px] text-right font-mono text-sm">{m.days ? `${m.days} d` : ''}</span>
+                  <span className="text-sm text-ink-muted">{m.rest}</span>
                 </li>
               ))}
             </ul>
           </div>
         )}
-        {n.advice && <p className="rounded bg-sunk px-3 py-2 text-md text-ink-2"><b>Advice:</b> {n.advice}</p>}
-        <p className="font-mono text-xs text-ink-faint">{n.prescriptionNumber}</p>
+        {t.advice && <p className="rounded bg-sunk px-3 py-2 text-md text-ink-2"><b>Advice:</b> {t.advice}</p>}
+        {n.errorReason && <p className="text-sm text-brick">{n.errorReason}</p>}
       </div>
     </Stagger.Item>
   );
 }
 
-export default function NotesTab({ patient, visits }) {
+export default function NotesTab({ patient, visits = [] }) {
   const q = usePatientNotes(patient.id);
   const [params, setParams] = useSearchParams();
   const writing = params.get('write');
@@ -284,30 +339,31 @@ export default function NotesTab({ patient, visits }) {
     v ? n.set('write', v) : n.delete('write');
     setParams(n, { replace: true });
   };
+  const list = [...(q.data || [])].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-md text-ink-muted">Visit summaries and prescriptions, newest first.</p>
+        <p className="text-md text-ink-muted">Visit notes, prescriptions and decisions, newest first.</p>
         <Button icon={NotebookPen} onClick={() => setWriting('new')}>Write note</Button>
       </div>
       {q.isPending ? (
         <Card><SkeletonRows /></Card>
       ) : q.isError ? (
         <ErrorState error={q.error} onRetry={q.refetch} what="notes" />
-      ) : q.data.length === 0 ? (
+      ) : list.length === 0 ? (
         <Card>
           <EmptyState icon={NotebookPen} title="No notes yet" action={<Button variant="secondary" icon={NotebookPen} onClick={() => setWriting('new')}>Write the first note</Button>}>
-            After you see {patient.firstName}, write what happened and what you prescribed. It shows up here and in Ask Utsho.
+            After you see {patient.name.split(' ')[0]}, write what happened and what you prescribed. It shows up here and in Ask Utsho.
           </EmptyState>
         </Card>
       ) : (
         <Stagger className="space-y-4">
-          {q.data.map((n) => <NoteCard key={n.id} n={n} patient={patient} />)}
+          {list.map((n) => <NoteCard key={n.id} n={n} patient={patient} />)}
         </Stagger>
       )}
-      <SidePanel open={!!writing} onClose={() => setWriting(null)} width={600} title={`Note for ${patient.fullName}`}>
-        {writing && <Composer patient={patient} visits={visits} visitId={writing !== 'new' ? writing : ''} onDone={() => setWriting(null)} />}
+      <SidePanel open={!!writing} onClose={() => setWriting(null)} width={600} title={`Note for ${patient.name}`}>
+        {writing && <Composer patient={patient} visits={visits} onDone={() => setWriting(null)} />}
       </SidePanel>
     </div>
   );

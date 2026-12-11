@@ -1,25 +1,27 @@
 import { motion } from 'framer-motion';
 import { Award, Banknote, Building2, CalendarDays, ChevronLeft, Clock, IdCard, Mail, MapPin, Phone, Power } from 'lucide-react';
 import { useParams, Link } from 'react-router-dom';
-import { useDoctor, useDoctorAppointments, useDoctorStatus } from '../../api/hooks';
+import { useDoctor, useDoctorStatus, useWeek } from '../../api/hooks';
+import { useAuth } from '../../auth/AuthProvider';
 import { useConfirm } from '../../components/Overlays';
 import { AnimatedNumber, Page, Stagger } from '../../components/motion';
 import { Avatar, Button, Card, EmptyState, ErrorState, Skeleton, StatusTag } from '../../components/ui';
-import { fmtDay, fmtTime, isoDate } from '../../lib/format';
+import { format, parseISO } from 'date-fns';
 
 export default function DoctorPage() {
   const { id } = useParams();
   const q = useDoctor(id);
-  const aq = useDoctorAppointments(id);
+  const aq = useWeek(id);
+  const { role } = useAuth();
   const status = useDoctorStatus();
   const confirm = useConfirm();
 
   if (q.isPending) return <Page><Skeleton className="h-40" /></Page>;
   if (q.isError) return <Page><ErrorState error={q.error} onRetry={q.refetch} what="this doctor" /></Page>;
   const d = q.data;
-  const visits = aq.data || [];
-  const today = isoDate(new Date());
-  const upcoming = visits.filter((v) => v.appointmentDate >= today && ['SCHEDULED', 'RESCHEDULED'].includes(v.status)).sort((a, b) => (a.appointmentDate + a.appointmentTime).localeCompare(b.appointmentDate + b.appointmentTime));
+  const visits = aq.data?.appointments || [];
+  const nowIso = new Date().toISOString();
+  const upcoming = visits.filter((v) => v.start >= nowIso && ['BOOKED', 'CHECKED_IN'].includes(v.status)).sort((a, b) => a.start.localeCompare(b.start));
   const active = d.status !== 'INACTIVE';
 
   return (
@@ -46,6 +48,7 @@ export default function DoctorPage() {
               {[
                 [Award, d.qualification],
                 [Clock, d.experience && `${d.experience} years experience`],
+                [MapPin, d.room && `${d.room}${d.unit ? ` · ${d.unit}` : ''}`],
                 [IdCard, d.licenseNumber && <span className="font-mono">{d.licenseNumber}</span>],
                 [Phone, d.phoneNumber && <span className="font-mono">{d.phoneNumber}</span>],
                 [Mail, d.email],
@@ -58,7 +61,7 @@ export default function DoctorPage() {
               ))}
             </Stagger>
           </Card>
-          <Card>
+          {role === 'ADMIN' && <Card>
             <Button
               variant={active ? 'secondary' : 'primary'}
               icon={Power}
@@ -70,19 +73,19 @@ export default function DoctorPage() {
             >
               {active ? 'Deactivate' : 'Activate'}
             </Button>
-          </Card>
+          </Card>}
         </div>
 
         <div className="space-y-5">
           <div className="grid grid-cols-3 gap-3">
-            {[['Upcoming', upcoming.length], ['Seen', visits.filter((v) => v.status === 'COMPLETED').length], ['All visits', visits.length]].map(([l, n]) => (
+            {[['Upcoming', upcoming.length], ['Seen', visits.filter((v) => v.status === 'SEEN').length], ['This week', visits.length]].map(([l, n]) => (
               <div key={l} className="rounded border border-line bg-card p-4">
                 <p className="text-sm font-semibold text-ink-muted">{l}</p>
                 <AnimatedNumber value={n} className="font-serif text-3xl font-semibold" />
               </div>
             ))}
           </div>
-          <Card title="Upcoming visits" bodyClass="p-2" actions={<Button size="sm" variant="text" to={`/schedule?doctor=${d.id}`}>Open schedule</Button>}>
+          <Card title="Upcoming this week" bodyClass="p-2" actions={<Button size="sm" variant="text" to={`/schedule?doctor=${d.id}`}>Open schedule</Button>}>
             {aq.isPending ? <Skeleton className="m-3 h-24" /> : upcoming.length === 0 ? (
               <EmptyState icon={CalendarDays} title="No upcoming visits" />
             ) : (
@@ -90,10 +93,10 @@ export default function DoctorPage() {
                 {upcoming.slice(0, 8).map((v) => (
                   <li key={v.id}>
                     <Link to={`/patients/${v.patientId}`} className="flex items-center gap-3 rounded px-3 py-2.5 hover:bg-sunk">
-                      <span className="w-32 font-mono text-md">{fmtDay(v.appointmentDate)} {fmtTime(v.appointmentTime)}</span>
+                      <span className="w-32 font-mono text-md">{format(parseISO(v.start), 'EEE dd MMM HH:mm')}</span>
                       <Avatar name={v.patientName} size={30} />
                       <span className="flex-1 font-semibold">{v.patientName}</span>
-                      <span className="hidden text-sm text-ink-muted sm:inline">{v.symptoms}</span>
+                      <span className="hidden text-sm text-ink-muted sm:inline">{v.visitTypeLabel}</span>
                     </Link>
                   </li>
                 ))}

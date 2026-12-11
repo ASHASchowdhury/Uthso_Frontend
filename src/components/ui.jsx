@@ -66,6 +66,10 @@ export function Tag({ tone = 'neutral', children, className, icon: Icon }) {
 }
 
 const statusMap = {
+  BOOKED: ['slate', 'Booked'],
+  CHECKED_IN: ['teal', 'Checked in'],
+  SEEN: ['moss', 'Seen'],
+  DNA: ['gold', 'Did not attend'],
   SCHEDULED: ['slate', 'Booked'],
   RESCHEDULED: ['gold', 'Moved'],
   COMPLETED: ['moss', 'Seen'],
@@ -78,6 +82,9 @@ export function StatusTag({ status }) {
   const [tone, label] = statusMap[status] || ['neutral', status || 'Unknown'];
   return <Tag tone={tone}>{label}</Tag>;
 }
+
+/** Backend tones (brick, gold, moss, teal, slate) map straight onto Tag tones. */
+export const toneOf = (t) => (tones[t] ? t : 'neutral');
 
 /* ---------- Card ---------- */
 export function Card({ title, actions, children, className, bodyClass = 'p-5', as: As = 'section', ...rest }) {

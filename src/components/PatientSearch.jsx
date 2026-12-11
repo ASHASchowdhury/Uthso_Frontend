@@ -3,8 +3,8 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { Search, UserPlus } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { usePatients } from '../api/hooks';
-import { patients as patientApi } from '../api/endpoints';
+import { usePatientSearch } from '../api/hooks';
+import { record } from '../api/endpoints';
 import { sexShort } from '../lib/format';
 import { Avatar } from './ui';
 
@@ -23,18 +23,13 @@ export default function PatientSearch({ onPick, placeholder = 'Find a patient: n
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const dq = useDebounced(q.trim().toLowerCase(), 250);
-  const { data: all = [] } = usePatients();
+  const { data: hits = [], isFetching } = usePatientSearch(dq);
   const navigate = useNavigate();
   const qc = useQueryClient();
   const listId = useId();
   const box = useRef(null);
 
-  const results = useMemo(() => {
-    if (dq.length < 2) return [];
-    return all
-      .filter((p) => [p.fullName, p.registrationNumber, p.phoneNumber].some((f) => f?.toLowerCase().includes(dq)))
-      .slice(0, 6);
-  }, [all, dq]);
+  const results = useMemo(() => (dq.length < 2 ? [] : hits.slice(0, 6)), [hits, dq]);
 
   useEffect(() => setActive(0), [dq]);
   useEffect(() => {
@@ -48,7 +43,7 @@ export default function PatientSearch({ onPick, placeholder = 'Find a patient: n
     setQ('');
     onPick ? onPick(p) : navigate(`/patients/${p.id}`);
   };
-  const prefetch = (p) => qc.prefetchQuery({ queryKey: ['patient', String(p.id)], queryFn: () => patientApi.byId(p.id) });
+  const prefetch = (p) => qc.prefetchQuery({ queryKey: ['summary', String(p.id)], queryFn: () => record.summary(p.id) });
 
   const onKey = (e) => {
     if (!results.length) return;
@@ -98,17 +93,17 @@ export default function PatientSearch({ onPick, placeholder = 'Find a patient: n
                 onMouseDown={(e) => (e.preventDefault(), pick(p))}
                 className={`flex cursor-pointer items-center gap-3 px-3 py-2.5 ${i === active ? 'bg-teal-soft' : ''}`}
               >
-                <Avatar name={p.fullName} size={32} />
+                <Avatar name={p.name} size={32} />
                 <div className="min-w-0 flex-1">
-                  <p className="truncate font-semibold">{p.fullName}</p>
+                  <p className="truncate font-semibold">{p.name}</p>
                   <p className="truncate text-sm text-ink-muted">
-                    <span className="font-mono">{p.registrationNumber}</span> · {p.age ?? '—'}
-                    {sexShort(p.gender)} · {p.city}
+                    <span className="font-mono">{p.mrn}</span> · {p.age ?? '—'}
+                    {sexShort(p.sex)}
                   </p>
                 </div>
               </li>
             ))}
-            {results.length === 0 && (
+            {results.length === 0 && !isFetching && (
               <li className="px-3 py-3 text-md text-ink-muted">
                 No patient found.{' '}
                 <Link to="/patients/new" className="link inline-flex items-center gap-1" onMouseDown={(e) => e.preventDefault()}>

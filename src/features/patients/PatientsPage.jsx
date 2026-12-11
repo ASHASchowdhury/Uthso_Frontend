@@ -1,33 +1,36 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Search, ShieldAlert, UserPlus, Users } from 'lucide-react';
-import { useMemo } from 'react';
+import { ChevronLeft, ChevronRight, Search, UserPlus, Users } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { usePatients } from '../../api/hooks';
-import { patients as api } from '../../api/endpoints';
+import { record } from '../../api/endpoints';
 import { Page } from '../../components/motion';
-import { Avatar, Button, Card, EmptyState, ErrorState, PageHeader, Skeleton, StatusTag, Tabs, Tag } from '../../components/ui';
-import { fmtDate, sexShort } from '../../lib/format';
+import { Avatar, Button, Card, EmptyState, ErrorState, PageHeader, Skeleton, Tabs, Tag, toneOf } from '../../components/ui';
+import { fmtDay, sexShort } from '../../lib/format';
 
 const PAGE = 25;
-const COLS = [
-  { key: 'fullName', label: 'Patient' },
-  { key: 'registrationNumber', label: 'MRN' },
-  { key: 'age', label: 'Age / sex', num: true },
-  { key: 'bloodGroup', label: 'Blood' },
-  { key: 'city', label: 'City' },
-  { key: 'registrationDate', label: 'Registered' },
-  { key: 'status', label: 'Status' },
+const COLS = ['Patient', 'MRN', 'Age / sex', 'Diagnosis', 'Where they are', 'Next visit', 'Flags'];
+const TABS = [
+  { value: 'mine', label: 'My patients' },
+  { value: 'cup', label: 'CUP work-up' },
+  { value: 'treatment', label: 'On treatment' },
+  { value: 'followup', label: 'Follow-up' },
+  { value: 'all', label: 'Everyone' },
+];
+const SORTS = [
+  { value: 'next_visit', label: 'Next visit' },
+  { value: 'name', label: 'Name' },
+  { value: 'stage', label: 'Stage' },
 ];
 
 export default function PatientsPage() {
   const [params, setParams] = useSearchParams();
-  const q = params.get('q') || '';
+  const urlQ = params.get('q') || '';
   const tab = params.get('tab') || 'all';
-  const sort = params.get('sort') || 'registrationDate:desc';
+  const sort = params.get('sort') || 'next_visit';
   const page = Number(params.get('page') || 1);
-  const [sortKey, sortDir] = sort.split(':');
-  const query = usePatients();
+  const [q, setQ] = useState(urlQ);
   const navigate = useNavigate();
   const qc = useQueryClient();
 
@@ -38,34 +41,23 @@ export default function PatientsPage() {
     setParams(next, { replace: true });
   };
 
-  const all = useMemo(() => query.data || [], [query.data]);
-  const counts = {
-    all: all.length,
-    active: all.filter((p) => p.status !== 'INACTIVE').length,
-    inactive: all.filter((p) => p.status === 'INACTIVE').length,
-  };
+  // the filter box waits 300 ms before asking the server
+  useEffect(() => {
+    const t = setTimeout(() => q !== urlQ && set({ q: q.trim() }), 300);
+    return () => clearTimeout(t);
+  }); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const rows = useMemo(() => {
-    const term = q.trim().toLowerCase();
-    let list = all.filter((p) => (tab === 'active' ? p.status !== 'INACTIVE' : tab === 'inactive' ? p.status === 'INACTIVE' : true));
-    if (term) list = list.filter((p) => [p.fullName, p.registrationNumber, p.phoneNumber, p.city].some((f) => f?.toLowerCase().includes(term)));
-    const dir = sortDir === 'asc' ? 1 : -1;
-    return [...list].sort((a, b) => {
-      const av = a[sortKey] ?? '';
-      const bv = b[sortKey] ?? '';
-      return (typeof av === 'number' ? av - bv : String(av).localeCompare(String(bv))) * dir;
-    });
-  }, [all, q, tab, sortKey, sortDir]);
-
-  const pages = Math.max(1, Math.ceil(rows.length / PAGE));
-  const shown = rows.slice((page - 1) * PAGE, page * PAGE);
-  const prefetch = (id) => qc.prefetchQuery({ queryKey: ['patient', String(id)], queryFn: () => api.byId(id), staleTime: 30_000 });
+  const query = usePatients({ tab, q: urlQ || undefined, sort, page: page - 1, size: PAGE });
+  const data = query.data;
+  const rows = data?.items || [];
+  const counts = data?.counts || {};
+  const prefetch = (id) => qc.prefetchQuery({ queryKey: ['summary', String(id)], queryFn: () => record.summary(id), staleTime: 30_000 });
 
   return (
     <Page>
       <PageHeader
         title="Patients"
-        sub="Everyone registered at the centre. Click a row to open the record."
+        sub="Who you're looking after, where each one is in their care, and who needs attention."
         actions={
           <Button icon={UserPlus} to="/patients/new">
             Register patient
@@ -75,19 +67,19 @@ export default function PatientsPage() {
 
       <Card bodyClass="p-0">
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 pt-3">
-          <Tabs
-            id="ptabs"
-            value={tab}
-            onChange={(v) => set({ tab: v === 'all' ? '' : v })}
-            items={[
-              { value: 'all', label: 'All', count: counts.all },
-              { value: 'active', label: 'Active', count: counts.active },
-              { value: 'inactive', label: 'Inactive', count: counts.inactive },
-            ]}
-          />
-          <div className="relative mb-2 w-full sm:w-72">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
-            <input className="input pl-9" placeholder="Filter by name, MRN, phone, city" aria-label="Filter patients" value={q} onChange={(e) => set({ q: e.target.value })} />
+          <Tabs id="ptabs" value={tab} onChange={(v) => set({ tab: v === 'all' ? '' : v })} items={TABS.map((t) => ({ ...t, count: counts[t.value] }))} />
+          <div className="mb-2 flex w-full gap-2 sm:w-auto">
+            <div className="relative flex-1 sm:w-64">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
+              <input className="input pl-9" placeholder="Name, MRN or phone" aria-label="Filter patients" value={q} onChange={(e) => setQ(e.target.value)} />
+            </div>
+            <select className="input w-auto" aria-label="Sort by" value={sort} onChange={(e) => set({ sort: e.target.value === 'next_visit' ? '' : e.target.value })}>
+              {SORTS.map((s) => (
+                <option key={s.value} value={s.value}>
+                  Sort: {s.label}
+                </option>
+              ))}
+            </select>
           </div>
         </div>
 
@@ -97,35 +89,29 @@ export default function PatientsPage() {
           </div>
         ) : (
           <div className="overflow-x-auto overflow-y-hidden">
-            <table className="w-full min-w-[820px] text-left">
-              <caption className="sr-only">Patients, sorted by {COLS.find((c) => c.key === sortKey)?.label}</caption>
+            <table className="w-full min-w-[880px] text-left">
+              <caption className="sr-only">Patients</caption>
               <thead className="sticky top-0 bg-sunk text-sm text-ink-muted">
                 <tr>
-                  {COLS.map((c) => {
-                    const active = c.key === sortKey;
-                    return (
-                      <th key={c.key} scope="col" aria-sort={active ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} className="border-y border-line px-4 py-2.5 font-semibold">
-                        <button className="inline-flex items-center gap-1 hover:text-ink" onClick={() => set({ sort: `${c.key}:${active && sortDir === 'asc' ? 'desc' : 'asc'}` })}>
-                          {c.label}
-                          {active && (sortDir === 'asc' ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />)}
-                        </button>
-                      </th>
-                    );
-                  })}
+                  {COLS.map((c) => (
+                    <th key={c} scope="col" className="border-y border-line px-4 py-2.5 font-semibold">
+                      {c}
+                    </th>
+                  ))}
                 </tr>
               </thead>
-              <tbody>
+              <tbody className={query.isPlaceholderData ? 'opacity-60 transition-opacity' : ''}>
                 {query.isPending
                   ? Array.from({ length: 6 }).map((_, i) => (
                       <tr key={i}>
                         {COLS.map((c) => (
-                          <td key={c.key} className="border-b border-line px-4 py-3.5">
+                          <td key={c} className="border-b border-line px-4 py-3.5">
                             <Skeleton className="h-4 w-3/4" />
                           </td>
                         ))}
                       </tr>
                     ))
-                  : shown.map((p, i) => (
+                  : rows.map((p, i) => (
                       <motion.tr
                         key={p.id}
                         initial={{ opacity: 0, y: 6 }}
@@ -140,28 +126,30 @@ export default function PatientsPage() {
                       >
                         <td className="border-b border-line px-4 py-3">
                           <span className="flex items-center gap-3">
-                            <Avatar name={p.fullName} size={34} />
+                            <Avatar name={p.name} size={34} />
                             <span>
-                              <span className="block font-semibold group-hover:text-teal-dark">{p.fullName}</span>
-                              <span className="block text-sm text-ink-muted">{p.phoneNumber}</span>
+                              <span className="block font-semibold group-hover:text-teal-dark">{p.name}</span>
+                              <span className="block text-sm text-ink-muted">{p.phone}</span>
                             </span>
                           </span>
                         </td>
-                        <td className="border-b border-line px-4 py-3 font-mono text-md">{p.registrationNumber}</td>
+                        <td className="border-b border-line px-4 py-3 font-mono text-md">{p.mrn}</td>
                         <td className="border-b border-line px-4 py-3 num">
-                          {p.age ?? '—'} {sexShort(p.gender)}
+                          {p.age ?? '—'} {sexShort(p.sex)}
                         </td>
-                        <td className="border-b border-line px-4 py-3">{p.bloodGroup || '—'}</td>
-                        <td className="border-b border-line px-4 py-3">{p.city}</td>
-                        <td className="border-b border-line px-4 py-3 font-mono text-md">{fmtDate(p.registrationDate)}</td>
+                        <td className="max-w-[240px] border-b border-line px-4 py-3">
+                          <span className="block truncate">{p.diagnosis || <span className="text-ink-faint">Not yet known</span>}</span>
+                          {p.stage && <span className="block text-sm text-ink-muted">{p.stage}</span>}
+                        </td>
+                        <td className="border-b border-line px-4 py-3 text-md">{p.currentStep || '—'}</td>
+                        <td className="border-b border-line px-4 py-3 font-mono text-md">{p.nextVisit ? fmtDay(p.nextVisit) : '—'}</td>
                         <td className="border-b border-line px-4 py-3">
                           <span className="flex flex-wrap gap-1">
-                            <StatusTag status={p.status} />
-                            {!p.allergies?.trim() && (
-                              <Tag tone="gold" icon={ShieldAlert}>
-                                No allergy record
+                            {(p.flags || []).map((f) => (
+                              <Tag key={f.type} tone={toneOf(f.tone)}>
+                                {f.label}
                               </Tag>
-                            )}
+                            ))}
                           </span>
                         </td>
                       </motion.tr>
@@ -169,19 +157,27 @@ export default function PatientsPage() {
               </tbody>
             </table>
             {!query.isPending && rows.length === 0 && (
-              <EmptyState icon={Users} title={q ? `No patients match “${q}”` : 'No patients here yet'} action={<Button variant="secondary" to="/patients/new" icon={UserPlus}>Register new patient</Button>} />
+              <EmptyState
+                icon={Users}
+                title={urlQ ? `No patients match “${urlQ}”` : 'No patients in this list'}
+                action={
+                  <Button variant="secondary" to="/patients/new" icon={UserPlus}>
+                    Register new patient
+                  </Button>
+                }
+              />
             )}
           </div>
         )}
 
-        {rows.length > PAGE && (
+        {data && data.totalPages > 1 && (
           <footer className="flex items-center justify-between px-4 py-3 text-md text-ink-muted">
             <span className="num">
-              {(page - 1) * PAGE + 1}–{Math.min(page * PAGE, rows.length)} of {rows.length}
+              {(page - 1) * PAGE + 1}–{Math.min(page * PAGE, data.totalItems)} of {data.totalItems}
             </span>
             <span className="flex gap-1">
               <Button size="sm" variant="secondary" icon={ChevronLeft} disabled={page <= 1} onClick={() => set({ page: String(page - 1) })} aria-label="Previous page" />
-              <Button size="sm" variant="secondary" icon={ChevronRight} disabled={page >= pages} onClick={() => set({ page: String(page + 1) })} aria-label="Next page" />
+              <Button size="sm" variant="secondary" icon={ChevronRight} disabled={page >= data.totalPages} onClick={() => set({ page: String(page + 1) })} aria-label="Next page" />
             </span>
           </footer>
         )}

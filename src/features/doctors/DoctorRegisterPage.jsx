@@ -17,13 +17,15 @@ const schema = z.object({
   qualification: z.string().optional(),
   experience: z.string().regex(/^\d{0,2}$/, 'Years, as a number').optional(),
   licenseNumber: z.string().trim().min(1, 'BMDC registration number is required'),
-  phoneNumber: z.string().trim().regex(/^\d{10,15}$/, 'Digits only, 10 to 15'),
+  phoneNumber: z.string().trim().refine((v) => !v || /^(?:\+?88)?01[3-9]\d{8}$/.test(v), 'Enter a Bangladesh mobile number like 01712345678').optional(),
+  room: z.string().optional(),
+  unit: z.string().optional(),
   email: z.union([z.literal(''), z.string().email('Check the email')]),
   consultationFee: z.string().regex(/^\d*$/, 'Amount in taka').optional(),
   availability: z.string().optional(),
   chamberAddress: z.string().optional(),
   loginEmail: z.string().trim().email('Login email is required'),
-  loginPassword: z.string().min(6, 'At least 6 characters'),
+  loginPassword: z.string().min(10, 'At least 10 characters'),
 });
 
 const SPECIALTIES = ['Medical Oncology', 'Radiation Oncology', 'Surgical Oncology', 'Histopathology', 'Haematology', 'Radiology', 'Palliative Care', 'Nuclear Medicine'];
@@ -41,7 +43,8 @@ export default function DoctorRegisterPage() {
 
   const submit = handleSubmit(async (data) => {
     try {
-      const d = await reg.mutateAsync(data);
+      // empty optional fields go as null so the backend's format checks skip them
+      const d = await reg.mutateAsync(Object.fromEntries(Object.entries(data).map(([k, v]) => [k, v === '' ? null : v])));
       toast.success(`${d.fullName} added`);
       release();
       navigate(`/doctors/${d.id}`);
@@ -73,10 +76,12 @@ export default function DoctorRegisterPage() {
         </Card>
         <Card title="Practice">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <Field label="Mobile" required id="phoneNumber" error={errors.phoneNumber?.message}><input inputMode="tel" {...f('phoneNumber')} /></Field>
+            <Field label="Mobile" id="phoneNumber" error={errors.phoneNumber?.message}><input inputMode="tel" {...f('phoneNumber')} /></Field>
             <Field label="Contact email" id="email" error={errors.email?.message}><input type="email" {...f('email')} /></Field>
             <Field label="Consultation fee (৳)" id="consultationFee" error={errors.consultationFee?.message}><input inputMode="numeric" {...f('consultationFee')} /></Field>
             <Field label="Availability" id="availability"><input {...f('availability')} /></Field>
+            <Field label="Room" id="room"><input {...f('room')} placeholder="Room 304" /></Field>
+            <Field label="Unit" id="unit"><input {...f('unit')} placeholder="Medical Oncology" /></Field>
             <Field label="Chamber address" id="chamberAddress" className="sm:col-span-2"><input {...f('chamberAddress')} /></Field>
           </div>
         </Card>

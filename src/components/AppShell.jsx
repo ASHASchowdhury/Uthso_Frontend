@@ -45,8 +45,8 @@ function useOnline() {
 }
 
 function NavItems({ compact, onNavigate }) {
-  const { data: today = [] } = useToday();
-  const waiting = today.filter((a) => a.status === 'SCHEDULED' || a.status === 'RESCHEDULED').length;
+  const { data: today } = useToday();
+  const waiting = (today?.clinic || []).filter((a) => a.status === 'BOOKED' || a.status === 'CHECKED_IN').length + (today?.counts.urgent || 0);
   return (
     <ul className="space-y-0.5">
       {NAV.map((item, i) =>
@@ -88,7 +88,7 @@ function NavItems({ compact, onNavigate }) {
                         'relative rounded-full bg-sand px-1.5 text-xs font-bold text-charcoal num',
                         compact && 'absolute right-2 top-1.5 px-1'
                       )}
-                      aria-label={`${waiting} visits still to see today`}
+                      aria-label={`${waiting} visits or urgent items waiting today`}
                     >
                       {waiting}
                     </motion.span>

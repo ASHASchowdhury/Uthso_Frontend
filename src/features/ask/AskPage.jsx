@@ -1,6 +1,6 @@
 import { Sparkles } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { usePatient, usePatientAppointments } from '../../api/hooks';
+import { usePatient } from '../../api/hooks';
 import PatientSearch from '../../components/PatientSearch';
 import { Page, Pulse } from '../../components/motion';
 import { Avatar, Button, Card, ErrorState, PageHeader, SkeletonRows } from '../../components/ui';
@@ -10,7 +10,6 @@ export default function AskPage() {
   const { patientId } = useParams();
   const navigate = useNavigate();
   const pq = usePatient(patientId);
-  const vq = usePatientAppointments(patientId);
 
   if (!patientId)
     return (
@@ -40,7 +39,7 @@ export default function AskPage() {
         }
       />
       <Card bodyClass="p-0" className="mx-auto h-[calc(100vh-220px)] min-h-[520px] max-w-2xl overflow-hidden">
-        {pq.isPending || vq.isPending ? <div className="p-6"><SkeletonRows /></div> : pq.isError ? <div className="p-6"><ErrorState error={pq.error} onRetry={pq.refetch} what="this record" /></div> : <AskPanel full patient={pq.data} visits={vq.data || []} />}
+        {pq.isPending ? <div className="p-6"><SkeletonRows /></div> : pq.isError ? <div className="p-6"><ErrorState error={pq.error} onRetry={pq.refetch} what="this record" /></div> : <AskPanel full patient={{ id: pq.data.id, name: pq.data.fullName, mrn: pq.data.mrn }} />}
       </Card>
     </Page>
   );

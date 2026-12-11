@@ -1,51 +1,50 @@
 import clsx from 'clsx';
+import { format, parseISO } from 'date-fns';
 import { motion } from 'framer-motion';
 import {
+  Activity,
   CalendarClock,
   CalendarPlus,
   Check,
   ChevronLeft,
+  CircleDot,
   Droplet,
-  HeartPulse,
-  History,
+  FileText,
+  FlaskConical,
   NotebookPen,
-  Mail,
-  MapPin,
   Phone,
   Pill,
-  Power,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   UserRound,
-  X,
 } from 'lucide-react';
-import { useEffect, useMemo } from 'react';
+import { useEffect } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { useCancelAppointment, useCompleteAppointment, usePatient, usePatientAppointments, usePatientStatus } from '../../api/hooks';
-import { SidePanel, useConfirm } from '../../components/Overlays';
+import { useAcknowledge, usePatient, usePatientAppointments, useResults, useSummary } from '../../api/hooks';
+import { SidePanel } from '../../components/Overlays';
 import { Page, Stagger } from '../../components/motion';
-import { Avatar, Button, Card, EmptyState, ErrorState, Skeleton, SkeletonRows, StatusTag, Tabs, Tag } from '../../components/ui';
-import { fmtDate, fmtDay, fmtTime } from '../../lib/format';
+import { Avatar, Button, Card, EmptyState, ErrorState, Skeleton, SkeletonRows, StatusTag, Tabs, Tag, toneOf } from '../../components/ui';
+import { fmtDate } from '../../lib/format';
 import AskPanel, { AskPanelTitle } from '../ask/AskPanel';
 import NotesTab from '../notes/NotesTab';
 import OriginTab from '../origin/OriginTab';
-import { nextVisit } from '../ask/engine';
 
-const knownNone = (v) => /^none( known)?$/i.test(String(v || '').trim());
+const when = (iso) => (iso ? format(parseISO(iso), 'EEE dd MMM · HH:mm') : '—');
 
-function SafetyStrip({ p }) {
-  const allergies = p.allergies?.trim();
-  if (allergies && !knownNone(allergies))
+function SafetyStrip({ s }) {
+  if (s.allergiesRecorded && s.allergies && !/^none/i.test(s.allergies))
     return (
       <motion.p initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex items-center gap-2 rounded bg-brick-tint px-3 py-1.5 text-md font-semibold text-brick" role="note">
-        <ShieldAlert className="h-4 w-4 shrink-0" /> Allergy: {allergies}
+        <ShieldAlert className="h-4 w-4 shrink-0" /> Allergy: {s.allergies}
+        {s.ecog != null && <span className="ml-auto font-medium text-ink-2">ECOG {s.ecog}</span>}
       </motion.p>
     );
-  if (allergies)
+  if (s.allergiesRecorded)
     return (
       <p className="flex items-center gap-2 rounded bg-moss-tint px-3 py-1.5 text-md font-medium text-moss-dark" role="note">
         <ShieldCheck className="h-4 w-4" /> No known allergies
+        {s.ecog != null && <span className="ml-auto text-ink-2">ECOG {s.ecog}</span>}
       </p>
     );
   return (
@@ -55,97 +54,143 @@ function SafetyStrip({ p }) {
   );
 }
 
-function PatientHeader({ p, actions }) {
+function PatientHeader({ h, s, diagnosis, actions }) {
   return (
     <header className="z-20 -mx-4 mb-5 border-b border-line bg-paper/90 px-4 py-4 backdrop-blur md:sticky md:top-0 md:-mx-6 md:px-6">
       <div className="flex flex-wrap items-center gap-4">
         <motion.div initial={{ scale: 0.8, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} transition={{ type: 'spring', stiffness: 300, damping: 20 }}>
-          <Avatar name={p.fullName} size={56} />
+          <Avatar name={h.name} size={56} />
         </motion.div>
         <div className="min-w-0 flex-[1_1_240px]">
           <div className="flex flex-wrap items-center gap-2">
-            <h1>{p.fullName}</h1>
-            <StatusTag status={p.status} />
+            <h1>{h.name}</h1>
+            {h.nameBn && <span className="bn text-lg text-ink-muted">{h.nameBn}</span>}
+            {h.cup && <Tag tone="ochre">CUP</Tag>}
           </div>
           <p className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-md text-ink-muted">
-            <span>
-              {p.age} y · {p.gender}
-            </span>
-            <span>DOB {fmtDate(p.dateOfBirth)}</span>
-            <span className="font-mono text-ink-2">{p.registrationNumber}</span>
-            {p.bloodGroup && (
-              <span className="flex items-center gap-1">
-                <Droplet className="h-3.5 w-3.5 text-brick" /> {p.bloodGroup}
-              </span>
+            <span>{h.age} y · {h.sex}</span>
+            <span>DOB {fmtDate(h.dateOfBirth)}</span>
+            <span className="font-mono text-ink-2">{h.mrn}</span>
+            {s.bloodGroup && s.bloodGroup !== 'Unknown' && (
+              <span className="flex items-center gap-1"><Droplet className="h-3.5 w-3.5 text-brick" /> {s.bloodGroup}</span>
             )}
+            {diagnosis?.text && <span className="text-ink-2">{diagnosis.text}{diagnosis.stage ? ` · ${diagnosis.stage}` : ''}</span>}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">{actions}</div>
       </div>
       <div className="mt-3">
-        <SafetyStrip p={p} />
+        <SafetyStrip s={s} />
       </div>
     </header>
   );
 }
 
-/** Care pathway from real visits: done → now → next. */
-function CareTimeline({ visits }) {
-  const sorted = [...visits].filter((v) => v.status !== 'CANCELLED').sort((a, b) => (a.appointmentDate + a.appointmentTime).localeCompare(b.appointmentDate + b.appointmentTime));
-  const nv = nextVisit(visits);
-  const steps = [{ label: 'Registered', state: 'done' }, ...sorted.slice(-4).map((v) => ({ label: v.symptoms || 'Consultation', date: v.appointmentDate, state: v.status === 'COMPLETED' ? 'done' : v.id === nv?.id ? 'now' : 'next' }))];
+/** The care pathway the backend works out: done → now → next. */
+function Pathway({ steps }) {
   return (
     <ol className="flex gap-0 overflow-x-auto pb-1">
-      {steps.map((s, i) => (
-        <li key={i} className="relative min-w-[130px] flex-1 pr-3">
-          {i < steps.length - 1 && (
-            <motion.span initial={{ scaleX: 0 }} animate={{ scaleX: 1 }} transition={{ delay: 0.2 + i * 0.15, duration: 0.4 }} className={clsx('absolute left-4 right-0 top-[11px] h-0.5 origin-left', s.state === 'done' ? 'bg-moss' : 'bg-line-strong')} />
-          )}
-          <motion.span
-            initial={{ scale: 0 }}
-            animate={{ scale: 1 }}
-            transition={{ delay: 0.1 + i * 0.15, type: 'spring', stiffness: 400, damping: 18 }}
-            className={clsx(
-              'relative z-10 flex h-6 w-6 items-center justify-center rounded-full border-2',
-              s.state === 'done' && 'border-moss bg-moss text-white',
-              s.state === 'now' && 'border-teal bg-card',
-              s.state === 'next' && 'border-line-strong bg-card'
+      {steps.map((st, i) => {
+        const state = st.state?.toLowerCase();
+        return (
+          <li key={st.key} className="relative min-w-[120px] flex-1 pr-3">
+            {i < steps.length - 1 && (
+              <motion.span initial={{ scaleX: 0 }} animate={{ scaleX: 1 }} transition={{ delay: 0.2 + i * 0.12, duration: 0.4 }} className={clsx('absolute left-4 right-0 top-[11px] h-0.5 origin-left', state === 'done' ? 'bg-moss' : 'bg-line-strong')} />
             )}
-          >
-            {s.state === 'done' && <Check className="h-3.5 w-3.5" strokeWidth={3} />}
-            {s.state === 'now' && <span className="h-2.5 w-2.5 animate-breathe rounded-full bg-teal" />}
-          </motion.span>
-          <p className={clsx('mt-2 text-md font-semibold leading-snug', s.state === 'next' && 'text-ink-muted')}>{s.label}</p>
-          {s.date && <p className="font-mono text-xs text-ink-faint">{fmtDate(s.date)}</p>}
-        </li>
-      ))}
+            <motion.span
+              initial={{ scale: 0 }}
+              animate={{ scale: 1 }}
+              transition={{ delay: 0.1 + i * 0.12, type: 'spring', stiffness: 400, damping: 18 }}
+              className={clsx(
+                'relative z-10 flex h-6 w-6 items-center justify-center rounded-full border-2',
+                state === 'done' && 'border-moss bg-moss text-white',
+                state === 'now' && 'border-teal bg-card',
+                state === 'next' && 'border-line-strong bg-card'
+              )}
+            >
+              {state === 'done' && <Check className="h-3.5 w-3.5" strokeWidth={3} />}
+              {state === 'now' && <span className="h-2.5 w-2.5 animate-breathe rounded-full bg-teal" />}
+            </motion.span>
+            <p className={clsx('mt-2 text-md font-semibold leading-snug', state === 'next' && 'text-ink-muted')}>{st.label}</p>
+            {st.date && <p className="font-mono text-xs text-ink-faint">{fmtDate(st.date)}</p>}
+          </li>
+        );
+      })}
     </ol>
   );
 }
 
-function Fact({ icon: Icon, label, children, tone = 'bg-sunk text-ink-muted' }) {
+function ResultsTab({ patientId }) {
+  const q = useResults(patientId);
+  const ack = useAcknowledge();
+  if (q.isPending) return <SkeletonRows rows={5} />;
+  if (q.isError) return <ErrorState error={q.error} onRetry={q.refetch} what="results" />;
+  const { labs = [], reports = [] } = q.data;
   return (
-    <Stagger.Item className="flex gap-3">
-      <span className={clsx('flex h-9 w-9 shrink-0 items-center justify-center rounded-icon', tone)}>
-        <Icon className="h-4 w-4" strokeWidth={1.75} />
-      </span>
-      <div className="min-w-0">
-        <p className="text-sm font-semibold text-ink-muted">{label}</p>
-        <div className="text-base text-ink">{children || <span className="text-ink-faint">Not recorded</span>}</div>
-      </div>
-    </Stagger.Item>
+    <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+      <Card title="Labs" bodyClass="p-0">
+        {labs.length === 0 ? (
+          <EmptyState icon={FlaskConical} title="No lab results yet" />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[560px] text-left">
+              <thead className="bg-sunk text-sm text-ink-muted">
+                <tr>{['Test', 'Result', 'Range', 'Reported', ''].map((h) => <th key={h} className="border-b border-line px-4 py-2.5 font-semibold">{h}</th>)}</tr>
+              </thead>
+              <tbody>
+                {labs.map((l) => (
+                  <tr key={l.id} className={clsx(l.critical && 'bg-brick-tint/50', l.enteredInError && 'opacity-50 line-through')}>
+                    <td className="border-b border-line px-4 py-2.5"><span className="font-semibold">{l.test}</span><span className="block text-sm text-ink-muted">{l.panel}</span></td>
+                    <td className="border-b border-line px-4 py-2.5 font-mono">
+                      {l.value} {l.unit}{' '}
+                      {l.flag && <Tag tone={l.critical ? 'brick' : 'gold'}>{l.critical ? 'Critical' : l.flag === 'H' ? 'High' : l.flag === 'L' ? 'Low' : l.flag}</Tag>}
+                    </td>
+                    <td className="border-b border-line px-4 py-2.5 font-mono text-sm text-ink-muted">{l.range}</td>
+                    <td className="border-b border-line px-4 py-2.5 font-mono text-sm">{fmtDate(l.reportedAt)}</td>
+                    <td className="border-b border-line px-4 py-2.5 text-right">
+                      {l.reviewed ? (
+                        <span className="text-sm text-moss">Reviewed</span>
+                      ) : (
+                        <Button size="sm" variant="secondary" loading={ack.isPending && ack.variables === l.id} onClick={() => ack.mutate(l.id)}>Reviewed</Button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+      <Card title="Reports" bodyClass="p-2">
+        {reports.length === 0 ? (
+          <EmptyState icon={FileText} title="No reports yet" />
+        ) : (
+          <ul>
+            {reports.map((r) => (
+              <li key={`${r.kind}${r.id}`} className="flex items-center gap-3 rounded px-3 py-2.5 hover:bg-sunk">
+                <FileText className="h-4 w-4 text-ink-faint" />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-semibold">{r.title}</span>
+                  <span className="block text-sm text-ink-muted">{r.kind.toLowerCase()} · {r.source} · {fmtDate(r.reportedAt)}</span>
+                </span>
+                {!r.reviewed && <Tag tone="gold">New</Tag>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+    </div>
   );
 }
 
-function VisitsTable({ visits, patientId }) {
-  const complete = useCompleteAppointment();
-  const cancel = useCancelAppointment();
-  const confirm = useConfirm();
-  const sorted = [...visits].sort((a, b) => (b.appointmentDate + b.appointmentTime).localeCompare(a.appointmentDate + a.appointmentTime));
-  if (!visits.length)
+function VisitsTab({ patientId }) {
+  const q = useAppointmentsSorted(patientId);
+  if (q.isPending) return <div className="p-5"><SkeletonRows /></div>;
+  if (q.isError) return <div className="p-5"><ErrorState error={q.error} onRetry={q.refetch} what="visits" /></div>;
+  if (!q.list.length)
     return (
       <EmptyState icon={CalendarClock} title="No visits yet" action={<Button variant="secondary" icon={CalendarPlus} to={`/schedule?book=1&patient=${patientId}`}>Book the first visit</Button>}>
-        Book a visit to start this patient's care pathway.
+        Book a visit to start this patient's care.
       </EmptyState>
     );
   return (
@@ -153,61 +198,38 @@ function VisitsTable({ visits, patientId }) {
       <table className="w-full min-w-[640px] text-left">
         <caption className="sr-only">Visits, newest first</caption>
         <thead className="bg-sunk text-sm text-ink-muted">
-          <tr>
-            {['When', 'Doctor', 'Reason', 'Status', ''].map((h) => (
-              <th key={h} scope="col" className="border-b border-line px-4 py-2.5 font-semibold">{h}</th>
-            ))}
-          </tr>
+          <tr>{['When', 'Doctor', 'Visit', 'Status'].map((h) => <th key={h} scope="col" className="border-b border-line px-4 py-2.5 font-semibold">{h}</th>)}</tr>
         </thead>
         <tbody>
-          {sorted.map((v, i) => {
-            const open = ['SCHEDULED', 'RESCHEDULED'].includes(v.status);
-            return (
-              <motion.tr key={v.id} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: i * 0.03 }} className="hover:bg-sunk/60">
-                <td className="border-b border-line px-4 py-3 font-mono text-md">{fmtDay(v.appointmentDate)} · {fmtTime(v.appointmentTime)}</td>
-                <td className="border-b border-line px-4 py-3">
-                  <Link to={`/doctors/${v.doctorId}`} className="font-medium hover:text-teal">{v.doctorName}</Link>
-                  <span className="block text-sm text-ink-muted">{v.specialization}</span>
-                </td>
-                <td className="border-b border-line px-4 py-3 text-md">{v.symptoms || '—'}</td>
-                <td className="border-b border-line px-4 py-3"><StatusTag status={v.status} /></td>
-                <td className="border-b border-line px-4 py-3 text-right">
-                  <span className="inline-flex gap-1">
-                    <Button size="sm" variant="quiet" icon={NotebookPen} to={`/patients/${patientId}/notes?write=${v.id}`} aria-label={`Write note for ${fmtDay(v.appointmentDate)} visit`} />
-                  </span>
-                  {open && (
-                    <span className="ml-1 inline-flex gap-1">
-                      <Button size="sm" variant="secondary" icon={Check} onClick={() => complete.mutate(v.id)} loading={complete.isPending && complete.variables === v.id}>Seen</Button>
-                      <Button
-                        size="sm"
-                        variant="quiet"
-                        icon={X}
-                        aria-label="Cancel visit"
-                        onClick={async () => (await confirm({ title: 'Cancel this visit?', body: `${fmtDay(v.appointmentDate)} at ${fmtTime(v.appointmentTime)} with ${v.doctorName}. The slot becomes free for others.`, confirmText: 'Cancel visit', cancelText: 'Keep it', tone: 'critical' })) && cancel.mutate(v.id)}
-                      />
-                    </span>
-                  )}
-                </td>
-              </motion.tr>
-            );
-          })}
+          {q.list.map((v, i) => (
+            <motion.tr key={v.id} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: i * 0.03 }} className="hover:bg-sunk/60">
+              <td className="border-b border-line px-4 py-3 font-mono text-md">{when(v.start)}</td>
+              <td className="border-b border-line px-4 py-3"><Link to={`/doctors/${v.doctorId}`} className="font-medium hover:text-teal">{v.doctorName}</Link></td>
+              <td className="border-b border-line px-4 py-3 text-md">{v.visitTypeLabel}{v.reason ? ` · ${v.reason}` : ''}</td>
+              <td className="border-b border-line px-4 py-3"><StatusTag status={v.status} /></td>
+            </motion.tr>
+          ))}
         </tbody>
       </table>
     </div>
   );
 }
 
-export default function RecordPage({ tab: forcedTab }) {
+function useAppointmentsSorted(id) {
+  const q = usePatientAppointments(id);
+  const list = [...(q.data || [])].sort((a, b) => b.start.localeCompare(a.start));
+  return { ...q, list };
+}
+
+export default function RecordPage() {
   const { id, tab: tabParam } = useParams();
-  const tab = forcedTab || tabParam || 'summary';
+  const tab = tabParam || 'summary';
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
-  const confirm = useConfirm();
+  const sq = useSummary(id);
   const pq = usePatient(id);
-  const vq = usePatientAppointments(id);
-  const status = usePatientStatus();
-  const p = pq.data;
-  const visits = useMemo(() => vq.data || [], [vq.data]);
+  const vq = useAppointmentsSorted(id);
+  const sum = sq.data;
   const askOpen = params.get('ask') === '1';
   const setAsk = (open) => {
     const n = new URLSearchParams(params);
@@ -216,11 +238,11 @@ export default function RecordPage({ tab: forcedTab }) {
   };
 
   useEffect(() => {
-    if (p) document.title = `${p.fullName} · ${p.registrationNumber} · Utsho`;
+    if (sum) document.title = `${sum.header.name} · ${sum.header.mrn} · Utsho`;
     return () => (document.title = 'Utsho');
-  }, [p]);
+  }, [sum]);
 
-  if (pq.isPending)
+  if (sq.isPending)
     return (
       <Page>
         <div className="mb-6 flex items-center gap-4">
@@ -233,15 +255,21 @@ export default function RecordPage({ tab: forcedTab }) {
         <SkeletonRows rows={5} />
       </Page>
     );
-  if (pq.isError)
+  if (sq.isError)
     return (
       <Page>
-        <ErrorState error={pq.error} onRetry={pq.refetch} what="this record" />
+        <ErrorState error={sq.error} onRetry={sq.refetch} what="this record" />
       </Page>
     );
 
-  const active = p.status !== 'INACTIVE';
-  const nv = nextVisit(visits);
+  const h = sum.header;
+  const s = sum.safety;
+  // the shape the notes, origin and Ask panels share
+  const patient = { id: h.id, name: h.name, mrn: h.mrn, age: h.age, sex: h.sex, cup: h.cup, allergies: s.allergiesRecorded ? s.allergies : null, leadDoctorId: s.leadDoctorId };
+  const nv = [...vq.list].reverse().find((v) => v.start >= new Date().toISOString() && ['BOOKED', 'CHECKED_IN'].includes(v.status));
+  const meds = (sum.problems || []).flatMap((p) => (p.medications || []).filter((m) => m.active).map((m) => ({ ...m, problem: p.name })));
+  const r = sum.cupReadiness;
+  const p = pq.data;
 
   return (
     <Page>
@@ -249,12 +277,14 @@ export default function RecordPage({ tab: forcedTab }) {
         <ChevronLeft className="h-4 w-4" /> Patients
       </Link>
       <PatientHeader
-        p={p}
+        h={h}
+        s={s}
+        diagnosis={sum.diagnosis}
         actions={
           <>
             <Button variant="secondary" icon={Sparkles} onClick={() => setAsk(true)}>Ask Utsho</Button>
-            <Button variant="secondary" icon={NotebookPen} to={`/patients/${p.id}/notes?write=new`}>Write note</Button>
-            <Button icon={CalendarPlus} to={`/schedule?book=1&patient=${p.id}`}>Book visit</Button>
+            <Button variant="secondary" icon={NotebookPen} to={`/patients/${h.id}/notes?write=new`}>Write note</Button>
+            <Button icon={CalendarPlus} to={`/schedule?book=1&patient=${h.id}`}>Book visit</Button>
           </>
         }
       />
@@ -265,9 +295,10 @@ export default function RecordPage({ tab: forcedTab }) {
         onChange={(t) => navigate(`/patients/${id}${t === 'summary' ? '' : `/${t}`}`)}
         items={[
           { value: 'summary', label: 'Summary' },
+          { value: 'results', label: 'Results' },
           { value: 'notes', label: 'Notes & Rx' },
-          { value: 'origin', label: 'Origin' },
-          { value: 'visits', label: 'Visits', count: visits.length },
+          ...(h.cup ? [{ value: 'origin', label: 'Origin' }] : []),
+          { value: 'visits', label: 'Visits', count: vq.list.length },
           { value: 'details', label: 'Details' },
         ]}
       />
@@ -276,16 +307,43 @@ export default function RecordPage({ tab: forcedTab }) {
         {tab === 'summary' && (
           <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
             <div className="space-y-5">
-              <Card title="Care pathway">
-                {vq.isPending ? <Skeleton className="h-16 w-full" /> : <CareTimeline visits={visits} />}
-              </Card>
-              <Card title="Clinical background">
-                <Stagger className="grid grid-cols-1 gap-5 sm:grid-cols-2">
-                  <Fact icon={HeartPulse} label="Medical history" tone="bg-teal-tint text-teal">{p.medicalHistory}</Fact>
-                  <Fact icon={Pill} label="Current medicines" tone="bg-ochre-tint text-ochre">{p.currentMedications}</Fact>
-                  <Fact icon={ShieldAlert} label="Allergies" tone="bg-brick-tint text-brick">{p.allergies}</Fact>
-                  <Fact icon={Droplet} label="Blood group" tone="bg-slate-tint text-slate">{p.bloodGroup}</Fact>
-                </Stagger>
+              {sum.pathway?.length > 0 && (
+                <Card title="Care pathway" actions={sum.diagnosis?.status && <Tag tone={toneOf(sum.diagnosis.status.tone)}>{sum.diagnosis.status.label}</Tag>}>
+                  <Pathway steps={sum.pathway} />
+                </Card>
+              )}
+              {h.cup && r && (
+                <Card title="Origin work-up" actions={<Button size="sm" variant="text" to={`/patients/${h.id}/origin`}>Open</Button>}>
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    {['pathology', 'ihc', 'petct', 'ngs'].map((k) => (
+                      <div key={k} className={clsx('rounded border p-3', r[k]?.present ? 'border-moss/30 bg-moss-tint/50' : 'border-dashed border-line-strong')}>
+                        <p className="flex items-center gap-1.5 text-sm font-semibold">
+                          {r[k]?.present ? <Check className="h-3.5 w-3.5 text-moss" /> : <CircleDot className="h-3.5 w-3.5 text-ink-faint" />}
+                          {r[k]?.label}
+                        </p>
+                        <p className="mt-0.5 text-sm text-ink-muted">{r[k]?.detail}</p>
+                      </div>
+                    ))}
+                  </div>
+                  {r.note && <p className="mt-3 text-md text-ink-2">{r.note}</p>}
+                </Card>
+              )}
+              <Card title="Key results" bodyClass="p-2" actions={<Button size="sm" variant="text" to={`/patients/${h.id}/results`}>All results</Button>}>
+                {(sum.keyResults || []).length === 0 ? (
+                  <EmptyState icon={FlaskConical} title="No results yet" />
+                ) : (
+                  <Stagger as="ul">
+                    {sum.keyResults.map((k) => (
+                      <Stagger.Item as="li" key={k.id} className={clsx('flex items-center gap-3 rounded px-3 py-2', k.critical && 'bg-brick-tint/60')}>
+                        <Activity className={clsx('h-4 w-4', k.critical ? 'text-brick' : 'text-ink-faint')} />
+                        <span className="flex-1 font-semibold">{k.test}</span>
+                        <span className="font-mono">{k.value} {k.unit}</span>
+                        {k.flag && <Tag tone={k.critical ? 'brick' : 'gold'}>{k.flag}</Tag>}
+                        <span className="hidden w-24 text-right font-mono text-sm text-ink-muted sm:inline">{fmtDate(k.date)}</span>
+                      </Stagger.Item>
+                    ))}
+                  </Stagger>
+                )}
               </Card>
             </div>
             <div className="space-y-5">
@@ -294,51 +352,78 @@ export default function RecordPage({ tab: forcedTab }) {
                   <Skeleton className="h-16" />
                 ) : nv ? (
                   <div>
-                    <p className="font-serif text-2xl font-semibold">{fmtDay(nv.appointmentDate)}</p>
-                    <p className="font-mono text-lg text-teal">{fmtTime(nv.appointmentTime)}</p>
-                    <p className="mt-2 text-md text-ink-2">{nv.doctorName} · {nv.specialization}</p>
-                    <p className="text-sm text-ink-muted">{nv.symptoms}</p>
+                    <p className="font-serif text-2xl font-semibold">{format(parseISO(nv.start), 'EEE, d MMM')}</p>
+                    <p className="font-mono text-lg text-teal">{format(parseISO(nv.start), 'HH:mm')}</p>
+                    <p className="mt-2 text-md text-ink-2">{nv.doctorName} · {nv.visitTypeLabel}</p>
                   </div>
                 ) : (
-                  <EmptyState icon={CalendarClock} title="Nothing booked" action={<Button size="sm" variant="secondary" to={`/schedule?book=1&patient=${p.id}`}>Book now</Button>} />
+                  <EmptyState icon={CalendarClock} title="Nothing booked" action={<Button size="sm" variant="secondary" to={`/schedule?book=1&patient=${h.id}`}>Book now</Button>} />
                 )}
               </Card>
-              <Card title="Reach the patient">
+              <Card title="Medicines" bodyClass="p-2">
+                {meds.length === 0 ? (
+                  <p className="px-3 py-2 text-md text-ink-muted">No active medicines.</p>
+                ) : (
+                  <ul>
+                    {meds.map((m) => (
+                      <li key={m.id} className="flex items-start gap-3 px-3 py-2">
+                        <Pill className="mt-0.5 h-4 w-4 text-ochre" />
+                        <span>
+                          <span className="block font-semibold">{m.name} {m.dose}</span>
+                          <span className="block text-sm text-ink-muted">{[m.frequency, m.route, m.problem].filter(Boolean).join(' · ')}</span>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Card>
+              <Card title="Care team">
                 <ul className="space-y-2.5 text-md">
-                  <li className="flex items-center gap-2"><Phone className="h-4 w-4 text-ink-faint" /> <a className="link font-mono" href={`tel:${p.phoneNumber}`}>{p.phoneNumber}</a></li>
-                  {p.email && <li className="flex items-center gap-2"><Mail className="h-4 w-4 text-ink-faint" /> {p.email}</li>}
-                  <li className="flex items-center gap-2"><MapPin className="h-4 w-4 text-ink-faint" /> {p.city}, {p.state}</li>
-                  {p.emergencyContactName && <li className="flex items-start gap-2"><UserRound className="mt-0.5 h-4 w-4 text-ink-faint" /> <span>{p.emergencyContactName} <span className="text-ink-muted">({p.emergencyContactRelation})</span><br /><span className="font-mono">{p.emergencyContactNumber}</span></span></li>}
+                  <li className="flex items-center gap-2"><UserRound className="h-4 w-4 text-ink-faint" /> Lead: {s.leadDoctor ? <Link className="link" to={`/doctors/${s.leadDoctorId}`}>{s.leadDoctor}</Link> : '—'}</li>
+                  {s.phone && <li className="flex items-center gap-2"><Phone className="h-4 w-4 text-ink-faint" /> Patient: <a className="link font-mono" href={`tel:${s.phone}`}>{s.phone}</a></li>}
                 </ul>
               </Card>
             </div>
           </div>
         )}
 
-        {tab === 'notes' && <NotesTab patient={p} visits={visits} />}
+        {tab === 'results' && <ResultsTab patientId={h.id} />}
 
-        {tab === 'origin' && <OriginTab patient={p} />}
+        {tab === 'notes' && <NotesTab patient={patient} visits={vq.list} />}
+
+        {tab === 'origin' && <OriginTab patient={patient} />}
 
         {tab === 'visits' && (
-          <Card bodyClass="p-0" title="All visits" actions={<Button size="sm" variant="text" icon={CalendarPlus} to={`/schedule?book=1&patient=${p.id}`}>Book</Button>}>
-            {vq.isPending ? <div className="p-5"><SkeletonRows /></div> : vq.isError ? <div className="p-5"><ErrorState error={vq.error} onRetry={vq.refetch} what="visits" /></div> : <VisitsTable visits={visits} patientId={p.id} />}
+          <Card bodyClass="p-0" title="All visits" actions={<Button size="sm" variant="text" icon={CalendarPlus} to={`/schedule?book=1&patient=${h.id}`}>Book</Button>}>
+            <VisitsTab patientId={h.id} />
           </Card>
         )}
 
         {tab === 'details' && (
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            <Card title="Identity & contact">
-              <dl className="grid grid-cols-[140px_1fr] gap-x-4 gap-y-2.5 text-md">
+          <Card title="Identity & contact">
+            {pq.isPending ? (
+              <SkeletonRows />
+            ) : pq.isError ? (
+              <ErrorState error={pq.error} onRetry={pq.refetch} what="details" />
+            ) : (
+              <dl className="grid grid-cols-[160px_1fr] gap-x-4 gap-y-2.5 text-md">
                 {[
-                  ['MRN', <span key="m" className="font-mono">{p.registrationNumber}</span>],
+                  ['MRN', <span key="m" className="font-mono">{p.mrn}</span>],
                   ['Name', p.fullName],
+                  ['Name (Bangla)', p.nameBn && <span key="bn" className="bn">{p.nameBn}</span>],
                   ['Date of birth', fmtDate(p.dateOfBirth)],
-                  ['Sex', p.gender],
-                  ['Mobile', <span key="ph" className="font-mono">{p.phoneNumber}</span>],
-                  ['Alternate', p.alternatePhone],
-                  ['Email', p.email],
-                  ['Address', [p.addressLine1, p.addressLine2, p.city, p.state, p.pincode, p.country].filter(Boolean).join(', ')],
-                  ['Registered', fmtDate(p.registrationDate)],
+                  ['Sex', p.sex],
+                  ['NID', p.nidMasked && <span key="nid" className="font-mono">{p.nidMasked}</span>],
+                  ['Mobile', <span key="ph" className="font-mono">{p.mobile}</span>],
+                  ['District', p.district],
+                  ['Address', p.address],
+                  ['Emergency contact', p.emergencyContactName && `${p.emergencyContactName} · ${p.emergencyContactPhone}`],
+                  ['Messages in', p.messageLanguage === 'BN' ? 'বাংলা' : 'English'],
+                  ['Referral', [p.referralReason, p.referredBy].filter(Boolean).join(' · ')],
+                  ['Lead consultant', p.leadDoctorName],
+                  ['Consent', [p.consentCare && 'care', p.consentSms && 'SMS', p.consentResearch && 'research'].filter(Boolean).join(', ')],
+                  ['Registered', fmtDate(p.registeredAt)],
+                  ['Status', <StatusTag key="st" status={p.status} />],
                 ].map(([k, v]) => (
                   <div key={k} className="contents">
                     <dt className="font-semibold text-ink-muted">{k}</dt>
@@ -346,32 +431,13 @@ export default function RecordPage({ tab: forcedTab }) {
                   </div>
                 ))}
               </dl>
-            </Card>
-            <Card title="Record status">
-              <p className="text-md text-ink-2">
-                {active ? 'This record is active and appears in lists and searches.' : 'This record is inactive. It stays in the archive and can be re-activated.'}
-              </p>
-              <Button
-                className="mt-4"
-                variant={active ? 'secondary' : 'primary'}
-                icon={Power}
-                loading={status.isPending}
-                onClick={async () => {
-                  if (active && !(await confirm({ title: `Mark ${p.firstName}'s record inactive?`, body: 'Use this when the patient has moved or care has ended. Nothing is deleted.', confirmText: 'Mark inactive' }))) return;
-                  status.mutate({ id: p.id, active: !active });
-                }}
-              >
-                {active ? 'Mark inactive' : 'Re-activate record'}
-              </Button>
-              <p className="mt-4 flex items-center gap-2 text-sm text-ink-muted"><History className="h-4 w-4" /> Inactive records are kept, never deleted.</p>
-              <div className="mt-3 flex gap-2"><Tag tone="neutral">Patient id {p.id}</Tag></div>
-            </Card>
-          </div>
+            )}
+          </Card>
         )}
       </div>
 
       <SidePanel open={askOpen} onClose={() => setAsk(false)} title={<AskPanelTitle />}>
-        <AskPanel patient={p} visits={visits} />
+        <AskPanel patient={patient} />
       </SidePanel>
     </Page>
   );

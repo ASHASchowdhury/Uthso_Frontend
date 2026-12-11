@@ -13,10 +13,11 @@ const LINES = [
   'Calm screens for hard days on the ward.',
 ];
 
-// Seeded by the backend "dev" profile (DevDataSeeder). Only shown in development builds.
+// Seeded by the backend "demo" profile (DemoDataSeeder, password UTSHO_DEMO_PASSWORD). Development builds only.
 const DEMO = [
-  { label: 'Doctor', email: 'nusrat@utsho.test', password: 'doctor123' },
-  { label: 'Admin', email: 'admin@utsho.test', password: 'admin123' },
+  { label: 'Doctor', email: 'dr.rahim@utsho.local', password: 'ChangeMe-Demo1' },
+  { label: 'Nurse', email: 'nurse@utsho.local', password: 'ChangeMe-Demo1' },
+  { label: 'Admin', email: 'admin@utsho.local', password: 'ChangeMe-Demo1' },
 ];
 
 export default function LoginPage() {
@@ -43,8 +44,7 @@ export default function LoginPage() {
     setBusy(true);
     try {
       const res = await login(form.email.trim(), form.password);
-      if (!res.ok) setError(res.message === 'User not found' ? "We don't have an account with that email." : res.message);
-      else navigate(params.get('next') || '/', { replace: true });
+      if (res.ok) navigate(params.get('next') || '/', { replace: true });
     } catch (err) {
       setError(err.message);
     } finally {
@@ -155,7 +155,7 @@ export default function LoginPage() {
 
           {import.meta.env.DEV && (
             <div className="mt-8 rounded border border-dashed border-line-strong p-4">
-              <p className="text-sm font-semibold text-ink-muted">Demo accounts (backend dev profile)</p>
+              <p className="text-sm font-semibold text-ink-muted">Demo accounts (backend demo profile)</p>
               <div className="mt-2 flex flex-wrap gap-2">
                 {DEMO.map((d) => (
                   <button

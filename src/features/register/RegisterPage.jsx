@@ -1,21 +1,23 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import clsx from 'clsx';
 import { AnimatePresence, motion } from 'framer-motion';
-import { AlertTriangle, CalendarPlus, Check, ChevronLeft, ExternalLink, KeyRound, UserPlus } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { AlertTriangle, CalendarPlus, Check, ChevronLeft, ExternalLink, UserPlus } from 'lucide-react';
+import { forwardRef, useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
+import toast from 'react-hot-toast';
 import { Link, useNavigate } from 'react-router-dom';
 import { patients as api } from '../../api/endpoints';
-import { useRegisterPatient } from '../../api/hooks';
+import { useDoctors, useNextMrn, useReference, useRegisterPatient } from '../../api/hooks';
+import { useAuth } from '../../auth/AuthProvider';
 import { Page } from '../../components/motion';
 import { Button, Card, Field, PageHeader } from '../../components/ui';
 import { useUnsavedGuard } from '../../hooks/useUnsavedGuard';
-import { BLOOD, DIVISIONS, REQUIRED, normalisePhone, patientSchema } from './schema';
-import toast from 'react-hot-toast';
+import { REFERRAL, REQUIRED, normalisePhone, patientSchema } from './schema';
 
 const LABELS = {
-  firstName: 'First name', lastName: 'Last name', dateOfBirth: 'Date of birth', gender: 'Sex', phoneNumber: 'Mobile',
-  addressLine1: 'Address', city: 'City / district', state: 'Division', pincode: 'Postcode', loginEmail: 'Portal email', loginPassword: 'Portal password',
+  fullName: 'Full name', dateOfBirth: 'Date of birth', sex: 'Sex', mobile: 'Mobile', district: 'District',
+  emergencyContactName: 'Emergency contact', emergencyContactPhone: 'Emergency phone', referralReason: 'Referral reason',
+  leadDoctorId: 'Lead consultant', consentCare: 'Consent', nid: 'NID',
 };
 
 function Ring({ value }) {
@@ -44,33 +46,67 @@ function Fieldset({ title, children, n }) {
   );
 }
 
+// forwardRef so react-hook-form's register() can attach to the real checkbox.
+const Check2 = forwardRef(function Check2({ label, hint, ...rest }, ref) {
+  return (
+    <label className="flex cursor-pointer items-start gap-3 rounded border border-line p-3 hover:bg-sunk sm:col-span-2">
+      <input ref={ref} type="checkbox" className="mt-1 h-4 w-4 accent-teal" {...rest} />
+      <span>
+        <span className="block font-semibold">{label}</span>
+        {hint && <span className="block text-sm text-ink-muted">{hint}</span>}
+      </span>
+    </label>
+  );
+});
+
 export default function RegisterPage() {
   const navigate = useNavigate();
+  const { user } = useAuth();
   const register$ = useRegisterPatient();
-  const [dupe, setDupe] = useState(null);
+  const ref = useReference();
+  const doctors = useDoctors();
+  const mrn = useNextMrn();
+  const [dupes, setDupes] = useState([]);
   const [submitted, setSubmitted] = useState(false);
   const {
-    register, handleSubmit, watch, setError, formState: { errors, isDirty, isSubmitting, isSubmitSuccessful },
+    register, handleSubmit, watch, setError, getValues, setValue, formState: { errors, isDirty, isSubmitting, isSubmitSuccessful },
   } = useForm({
     resolver: zodResolver(patientSchema),
     mode: 'onBlur',
     reValidateMode: 'onChange',
-    defaultValues: { country: 'Bangladesh', gender: '', bloodGroup: '', email: '', alternatePhone: '', emergencyContactNumber: '' },
+    defaultValues: {
+      sex: undefined, bloodGroup: 'Unknown', messageLanguage: 'BN', district: '', referralReason: undefined,
+      leadDoctorId: user?.doctorId ? String(user.doctorId) : '', consentCare: false, consentResearch: false, consentSms: true,
+    },
   });
   const releaseGuard = useUnsavedGuard(isDirty && !isSubmitSuccessful);
 
+  // The select only keeps the signed-in doctor as default once its option exists.
+  useEffect(() => {
+    if (!user?.doctorId || !doctors.data?.length) return;
+    const cur = getValues('leadDoctorId');
+    // Re-apply even when the form already holds it: the <select> rendered before its options existed.
+    if (!cur || cur === String(user.doctorId)) setValue('leadDoctorId', String(user.doctorId));
+  }, [doctors.data, user?.doctorId, getValues, setValue]);
+
   const values = watch();
-  const filled = REQUIRED.filter((k) => String(values[k] ?? '').trim()).length;
+  const filled = REQUIRED.filter((k) => (k === 'consentCare' ? values[k] === true : String(values[k] ?? '').trim())).length;
   const progress = filled / REQUIRED.length;
 
-  // Duplicate check on the mobile number (debounced).
-  const phone = normalisePhone(values.phoneNumber || '');
+  // Duplicate check on name + date of birth, mobile and NID (debounced).
+  const mobile = normalisePhone(values.mobile || '');
+  const { fullName = '', dateOfBirth = '', nid = '' } = values;
   useEffect(() => {
-    setDupe(null);
-    if (!/^01[3-9]\d{8}$/.test(phone)) return;
-    const t = setTimeout(() => api.byPhone(phone).then(setDupe).catch(() => setDupe(null)), 350);
+    const params = {
+      name: fullName.trim().length >= 3 ? fullName.trim() : undefined,
+      dob: dateOfBirth || undefined,
+      mobile: /^01[3-9]\d{8}$/.test(mobile) ? mobile : undefined,
+      nid: nid.length >= 10 ? nid : undefined,
+    };
+    if (!params.mobile && !params.nid && !(params.name && params.dob)) return setDupes([]);
+    const t = setTimeout(() => api.duplicates(params).then(setDupes).catch(() => setDupes([])), 400);
     return () => clearTimeout(t);
-  }, [phone]);
+  }, [fullName, dateOfBirth, mobile, nid]);
 
   const f = (name, extra = {}) => ({
     id: name,
@@ -83,26 +119,36 @@ export default function RegisterPage() {
 
   const onSubmit = (andBook) =>
     handleSubmit(async (data) => {
+      const body = { ...data, nid: data.nid || null, nameBn: data.nameBn || null, address: data.address || null, referredBy: data.referredBy || null };
       try {
-        const p = await register$.mutateAsync(data);
-        toast.success(`${p.fullName} registered · ${p.registrationNumber}`);
+        const p = await register$.mutateAsync(body);
+        toast.success(`${data.fullName} registered · ${p.mrn}`);
         releaseGuard();
         navigate(andBook ? `/schedule?book=1&patient=${p.id}` : `/patients/${p.id}`);
       } catch (err) {
-        Object.entries(err.errors || {}).forEach(([k, m]) => setError(k, { message: m }));
-        if (/email/i.test(err.message)) setError('loginEmail', { message: err.message });
-        if (/phone/i.test(err.message)) setError('phoneNumber', { message: err.message });
+        setSubmitted(true);
+        const fields = err.errors || {};
+        Object.entries(fields).forEach(([k, m]) => setError(k, { message: m }));
+        if (err.field && !fields[err.field]) setError(err.field, { message: err.message });
+        if (!err.field && !Object.keys(fields).length) toast.error(err.message);
       }
     }, () => setSubmitted(true));
 
   const errorList = Object.entries(errors);
+  const districts = ref.data?.districts || [];
+  const bloods = ref.data?.bloodGroups || ['Unknown'];
+  const sexes = ref.data?.sexes || [
+    { value: 'FEMALE', label: 'Female' },
+    { value: 'MALE', label: 'Male' },
+    { value: 'OTHER', label: 'Other' },
+  ];
 
   return (
     <Page>
       <Link to="/patients" className="mb-3 inline-flex items-center gap-1 text-md text-ink-muted hover:text-ink">
         <ChevronLeft className="h-4 w-4" /> Patients
       </Link>
-      <PageHeader title="Register a patient" sub="Takes about two minutes. Fields marked * are needed to create the record." />
+      <PageHeader title="Register a patient" sub="Takes about two minutes. Fields marked * are needed to open the record." />
 
       <AnimatePresence>
         {submitted && errorList.length > 0 && (
@@ -123,70 +169,89 @@ export default function RegisterPage() {
 
       <form noValidate onSubmit={onSubmit(false)} className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
         <div className="space-y-5">
-          <Fieldset title="Identity" n={0}>
-            <Field label="First name" required id="firstName" error={errors.firstName?.message}><input {...f('firstName')} autoComplete="off" /></Field>
-            <Field label="Last name" required id="lastName" error={errors.lastName?.message}><input {...f('lastName')} autoComplete="off" /></Field>
+          <Fieldset title="Who they are" n={0}>
+            <Field label="Full name" required id="fullName" error={errors.fullName?.message}><input {...f('fullName')} autoComplete="off" /></Field>
+            <Field label="Name in Bangla" id="nameBn"><input {...f('nameBn')} lang="bn" className="input bn" autoComplete="off" /></Field>
             <Field label="Date of birth" required id="dateOfBirth" error={errors.dateOfBirth?.message}><input type="date" {...f('dateOfBirth')} max={new Date().toISOString().slice(0, 10)} /></Field>
-            <Field label="Sex" required id="gender-label" error={errors.gender?.message}>
-              <div id="gender" tabIndex={-1} className="grid grid-cols-3 gap-2" role="radiogroup" aria-labelledby="gender-label-text" aria-invalid={errors.gender ? 'true' : undefined}>
-                {['Female', 'Male', 'Other'].map((g) => (
-                  <label key={g} className={clsx('flex min-h-[44px] cursor-pointer items-center justify-center rounded border text-md font-semibold transition', values.gender === g ? 'border-teal bg-teal-soft text-teal-dark' : 'border-line-strong bg-card hover:border-ink-faint')}>
-                    <input type="radio" value={g} {...register('gender')} className="sr-only" />
-                    {g}
+            <Field label="Sex" required id="sex-label" error={errors.sex?.message}>
+              <div id="sex" tabIndex={-1} className="grid grid-cols-3 gap-2" role="radiogroup" aria-invalid={errors.sex ? 'true' : undefined}>
+                {sexes.map((g) => (
+                  <label key={g.value} className={clsx('flex min-h-[44px] cursor-pointer items-center justify-center rounded border text-md font-semibold transition', values.sex === g.value ? 'border-teal bg-teal-soft text-teal-dark' : 'border-line-strong bg-card hover:border-ink-faint')}>
+                    <input type="radio" value={g.value} {...register('sex')} className="sr-only" />
+                    {g.label}
                   </label>
                 ))}
               </div>
             </Field>
+            <Field label="National ID" id="nid" hint="Stored encrypted; only the last 4 digits are shown." error={errors.nid?.message}><input inputMode="numeric" {...f('nid')} autoComplete="off" /></Field>
             <Field label="Blood group" id="bloodGroup">
               <select {...f('bloodGroup')}>
-                <option value="">Not known</option>
-                {BLOOD.map((b) => <option key={b}>{b}</option>)}
+                {bloods.map((b) => <option key={b}>{b}</option>)}
               </select>
             </Field>
           </Fieldset>
 
-          <Fieldset title="Contact" n={1}>
-            <Field label="Mobile" required id="phoneNumber" hint="Accepts +880. Used for SMS reminders." error={errors.phoneNumber?.message}><input inputMode="tel" placeholder="01712345678" {...f('phoneNumber')} /></Field>
-            <Field label="Alternate mobile" id="alternatePhone" error={errors.alternatePhone?.message}><input inputMode="tel" {...f('alternatePhone')} /></Field>
-            <Field label="Email" id="email" error={errors.email?.message} className="sm:col-span-2"><input type="email" {...f('email')} /></Field>
-            <Field label="Address" required id="addressLine1" error={errors.addressLine1?.message} className="sm:col-span-2"><input placeholder="House, road, area" {...f('addressLine1')} /></Field>
-            <Field label="Address line 2" id="addressLine2" className="sm:col-span-2"><input {...f('addressLine2')} /></Field>
-            <Field label="City / district" required id="city" error={errors.city?.message}><input {...f('city')} /></Field>
-            <Field label="Division" required id="state" error={errors.state?.message}>
-              <select {...f('state')}>
+          <Fieldset title="How to reach them" n={1}>
+            <Field label="Mobile" required id="mobile" hint="Accepts +880. Used for SMS reminders." error={errors.mobile?.message}><input inputMode="tel" placeholder="01712345678" {...f('mobile')} /></Field>
+            <Field label="District" required id="district" error={errors.district?.message}>
+              <select {...f('district')}>
                 <option value="">Choose…</option>
-                {DIVISIONS.map((d) => <option key={d}>{d}</option>)}
+                {districts.map((d) => <option key={d}>{d}</option>)}
               </select>
             </Field>
-            <Field label="Postcode" required id="pincode" error={errors.pincode?.message}><input inputMode="numeric" placeholder="1205" {...f('pincode')} /></Field>
-            <Field label="Country" id="country"><input {...f('country')} /></Field>
+            <Field label="Address" id="address" className="sm:col-span-2"><input placeholder="House, road, area" {...f('address')} /></Field>
+            <Field label="Emergency contact" required id="emergencyContactName" error={errors.emergencyContactName?.message}><input placeholder="Name and relation" {...f('emergencyContactName')} /></Field>
+            <Field label="Emergency phone" required id="emergencyContactPhone" error={errors.emergencyContactPhone?.message}><input inputMode="tel" {...f('emergencyContactPhone')} /></Field>
+            <Field label="Messages in" id="messageLanguage">
+              <div className="grid grid-cols-2 gap-2" role="radiogroup">
+                {[['BN', 'বাংলা'], ['EN', 'English']].map(([v, l]) => (
+                  <label key={v} className={clsx('flex min-h-[44px] cursor-pointer items-center justify-center rounded border text-md font-semibold transition', values.messageLanguage === v ? 'border-teal bg-teal-soft text-teal-dark' : 'border-line-strong bg-card hover:border-ink-faint')}>
+                    <input type="radio" value={v} {...register('messageLanguage')} className="sr-only" />
+                    {l}
+                  </label>
+                ))}
+              </div>
+            </Field>
           </Fieldset>
 
-          <Fieldset title="Emergency contact" n={2}>
-            <Field label="Name" id="emergencyContactName"><input {...f('emergencyContactName')} /></Field>
-            <Field label="Relation" id="emergencyContactRelation"><input placeholder="Spouse, son, daughter…" {...f('emergencyContactRelation')} /></Field>
-            <Field label="Mobile" id="emergencyContactNumber" error={errors.emergencyContactNumber?.message}><input inputMode="tel" {...f('emergencyContactNumber')} /></Field>
+          <Fieldset title="Referral and care team" n={2}>
+            <Field label="Why they were referred" required id="referralReason" error={errors.referralReason?.message} className="sm:col-span-2">
+              <select {...f('referralReason')} defaultValue="">
+                <option value="" disabled>Choose…</option>
+                {REFERRAL.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
+              </select>
+            </Field>
+            <Field label="Referred by" id="referredBy"><input placeholder="Doctor or hospital" {...f('referredBy')} /></Field>
+            <Field label="Lead consultant" required id="leadDoctorId" error={errors.leadDoctorId?.message}>
+              <select {...f('leadDoctorId')}>
+                <option value="">Choose…</option>
+                {(doctors.data || []).filter((d) => d.status !== 'INACTIVE').map((d) => (
+                  <option key={d.id} value={d.id}>{d.fullName} · {d.specialization}</option>
+                ))}
+              </select>
+            </Field>
           </Fieldset>
 
-          <Fieldset title="Clinical background" n={3}>
-            <Field label="Allergies" id="allergies" hint="Write “None known” if the patient has none. Shown on every screen of the record." className="sm:col-span-2"><input {...f('allergies')} /></Field>
-            <Field label="Medical history" id="medicalHistory" className="sm:col-span-2"><textarea rows={3} {...f('medicalHistory')} /></Field>
-            <Field label="Current medicines" id="currentMedications" className="sm:col-span-2"><textarea rows={2} {...f('currentMedications')} /></Field>
-          </Fieldset>
-
-          <Fieldset title="Patient portal login" n={4}>
-            <Field label="Portal email" required id="loginEmail" error={errors.loginEmail?.message}><input type="email" autoComplete="off" {...f('loginEmail')} /></Field>
-            <Field label="Temporary password" required id="loginPassword" hint="Share it with the patient privately." error={errors.loginPassword?.message}><input type="password" autoComplete="new-password" {...f('loginPassword')} /></Field>
+          <Fieldset title="Consent" n={3}>
+            <Check2 id="consentCare" label="Consents to treatment and an electronic record *" hint="Required to open the record." {...register('consentCare')} aria-invalid={errors.consentCare ? 'true' : undefined} />
+            {errors.consentCare && <p className="text-sm font-medium text-brick sm:col-span-2">{errors.consentCare.message}</p>}
+            <Check2 label="SMS reminders" hint="Visit reminders and results-ready messages." {...register('consentSms')} />
+            <Check2 label="De-identified research use" hint="Optional. Their care is the same either way." {...register('consentResearch')} />
           </Fieldset>
         </div>
 
         <aside className="space-y-4 lg:sticky lg:top-6">
           <AnimatePresence>
-            {dupe && (
+            {dupes.length > 0 && (
               <motion.div initial={{ opacity: 0, scale: 0.96 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.96 }} className="rounded border border-gold/30 bg-gold-tint p-4" role="status">
-                <p className="flex items-center gap-2 font-semibold text-gold"><AlertTriangle className="h-4 w-4" /> This mobile is already registered</p>
-                <p className="mt-1 text-md text-ink-2">{dupe.fullName} · <span className="font-mono">{dupe.registrationNumber}</span> · {dupe.age}{dupe.gender?.[0]}</p>
-                <Link to={`/patients/${dupe.id}`} className="link mt-2 inline-flex items-center gap-1 text-md">Open that record instead <ExternalLink className="h-3.5 w-3.5" /></Link>
+                <p className="flex items-center gap-2 font-semibold text-gold"><AlertTriangle className="h-4 w-4" /> Possibly already registered</p>
+                {dupes.slice(0, 3).map((d) => (
+                  <div key={d.id} className="mt-2 text-md text-ink-2">
+                    <p>{d.name} · <span className="font-mono">{d.mrn}</span> · {d.age}{d.sex?.[0]}</p>
+                    <p className="text-sm text-ink-muted">{d.message || `Same ${d.matchedOn?.join(', ').toLowerCase()}`}</p>
+                    <Link to={`/patients/${d.id}`} className="link inline-flex items-center gap-1 text-sm">Open that record <ExternalLink className="h-3.5 w-3.5" /></Link>
+                  </div>
+                ))}
               </motion.div>
             )}
           </AnimatePresence>
@@ -206,13 +271,12 @@ export default function RegisterPage() {
             </div>
             <div className="mt-4 rounded bg-sunk p-3">
               <p className="text-sm font-semibold text-ink-muted">MRN</p>
-              <p className="font-mono text-md text-ink-2">Assigned when you save</p>
+              <p className="font-mono text-md text-ink-2">{mrn.data?.mrn ? `${mrn.data.mrn} (likely)` : 'Assigned when you save'}</p>
             </div>
             <div className="mt-4 space-y-2">
               <Button type="submit" size="lg" icon={UserPlus} loading={isSubmitting} className="w-full">Register patient</Button>
               <Button type="button" variant="secondary" icon={CalendarPlus} className="w-full" onClick={onSubmit(true)} disabled={isSubmitting}>Register and book a visit</Button>
             </div>
-            <p className="mt-3 flex items-start gap-2 text-sm text-ink-muted"><KeyRound className="mt-0.5 h-3.5 w-3.5 shrink-0" />The portal password is stored hashed and never shown again.</p>
           </Card>
         </aside>
       </form>
